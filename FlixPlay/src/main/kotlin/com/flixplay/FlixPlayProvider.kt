@@ -5,6 +5,7 @@ import com.lagradost.cloudstream3.LoadResponse
 import com.lagradost.cloudstream3.MainAPI
 import com.lagradost.cloudstream3.MainPageRequest
 import com.lagradost.cloudstream3.SearchResponse
+import com.lagradost.cloudstream3.Score
 import com.lagradost.cloudstream3.ShowStatus
 import com.lagradost.cloudstream3.SubtitleFile
 import com.lagradost.cloudstream3.TvType
@@ -99,7 +100,7 @@ class FlixPlay : MainAPI() {
         val year = (data.release_date ?: data.first_air_date)?.take(4)?.toIntOrNull()
         val poster = data.poster_path?.let { imageBase + it }
         val backdrop = data.backdrop_path?.let { backdropBase + it }
-        val rating = data.vote_average?.times(10)?.roundToInt()
+        val score = data.vote_average?.let { Score.from(it, 10) }
         val tags = data.genres?.mapNotNull { it.name }?.takeIf { it.isNotEmpty() }
         val recs = data.recommendations?.results.orEmpty()
             .mapNotNull { it.toSearchResponse(if (isSeries) "tv" else "movie") }
@@ -114,7 +115,7 @@ class FlixPlay : MainAPI() {
                 this.backgroundPosterUrl = backdrop
                 this.year = year
                 this.plot = data.overview
-                this.rating = rating
+                this.score = score
                 this.tags = tags
                 this.duration = data.episode_run_time?.firstOrNull()
                 this.showStatus = showStatusOf(data.status)
@@ -132,7 +133,7 @@ class FlixPlay : MainAPI() {
                 this.backgroundPosterUrl = backdrop
                 this.year = year
                 this.plot = data.overview
-                this.rating = rating
+                this.score = score
                 this.tags = tags
                 this.duration = data.runtime
                 this.recommendations = recs
