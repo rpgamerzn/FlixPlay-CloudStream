@@ -39,11 +39,22 @@ jobs:
         with:
           packages: ''
 
+      - name: Pre-warm JitPack snapshot
+        run: |
+          for i in 1 2 3; do
+            curl -fsSL "https://jitpack.io/com/github/recloudstream/gradle/master-SNAPSHOT/gradle-master-SNAPSHOT.pom" -o /dev/null && break
+            sleep 15
+          done
+
       - name: Build plugins
         run: |
           cd $GITHUB_WORKSPACE/src
           chmod +x gradlew
-          ./gradlew assemble --refresh-dependencies --no-daemon
+          for i in 1 2 3; do
+            if ./gradlew assemble --refresh-dependencies --no-daemon; then break; fi
+            echo "retrying gradle assemble ($i/3)"
+            sleep 20
+          done
           ./gradlew makePluginsJson -PoutputFile="build/plugins.json" --no-daemon
 
       - name: Collect artifacts
