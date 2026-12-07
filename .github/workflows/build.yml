@@ -30,9 +30,9 @@ jobs:
           path: builds
 
       - name: Clean old builds
-        run: rm -f $GITHUB_WORKSPACE/builds/*.cs3 $GITHUB_WORKSPACE/builds/plugins.json
+        run: rm -f $GITHUB_WORKSPACE/builds/*.cs3 $GITHUB_WORKSPACE/builds/plugins.json $GITHUB_WORKSPACE/builds/repo.json
 
-      - name: Setup JDK 17 for Android SDK
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -43,19 +43,21 @@ jobs:
         with:
           packages: ''
 
-      - name: Setup JDK 11 for Gradle
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 11
-
       - name: Build plugins
         run: |
           cd $GITHUB_WORKSPACE/src
           chmod +x gradlew
-          ./gradlew make makePluginsJson --no-daemon --stacktrace
-          cp FlixPlay/build/*.cs3 $GITHUB_WORKSPACE/builds/
-          cp build/plugins.json $GITHUB_WORKSPACE/builds/
+          ./gradlew assemble --refresh-dependencies --no-daemon
+          ./gradlew makePluginsJson -PoutputFile="build/plugins.json" --no-daemon
+
+      - name: Collect artifacts
+        run: |
+          REPO_BASE_URL="https://github.com/${{ github.repository }}/raw/refs/heads/builds"
+          cd $GITHUB_WORKSPACE/src
+          find . -type f -name "*.cs3" -exec cp {} $GITHUB_WORKSPACE/builds/ \;
+          cp build/plugins.json $GITHUB_WORKSPACE/builds/plugins.json
+          sed -i -E 's|"url": "[^"]*/([^/]+)\.cs3"|"url": "'"$REPO_BASE_URL"'/\1.cs3"|g' $GITHUB_WORKSPACE/builds/plugins.json
+          sed -i -E 's|"jarUrl": "[^"]*/([^/]+)\.jar"|"jarUrl": "'"$REPO_BASE_URL"'/\1.jar"|g' $GITHUB_WORKSPACE/builds/plugins.json
 
       - name: Push builds
         run: |
