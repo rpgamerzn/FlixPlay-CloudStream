@@ -3,7 +3,5 @@
   "iconUrl": "https://www.google.com/s2/favicons?domain=flixplay.site.je&sz=256",
   "description": "Movies and series from flixplay.site.je (testing plugin)",
   "manifestVersion": 1,
-  "pluginLists": [
-    "https://raw.githubusercontent.com/rpgamerzn/FlixPlay-CloudStream/builds/plugins.json"
-  ]
+  "pluginLists": ["https://github.com/rpgamerzn/FlixPlay-CloudStream/raw/refs/heads/builds/plugins.json"]
 }
