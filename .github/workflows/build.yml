@@ -54,6 +54,15 @@ jobs:
           cp build/plugins.json $GITHUB_WORKSPACE/builds/plugins.json
           sed -i -E 's|"url": "[^"]*/([^/]+)\.cs3"|"url": "'"$REPO_BASE_URL"'/\1.cs3"|g' $GITHUB_WORKSPACE/builds/plugins.json
           sed -i -E 's|"jarUrl": "[^"]*/([^/]+)\.jar"|"jarUrl": "'"$REPO_BASE_URL"'/\1.jar"|g' $GITHUB_WORKSPACE/builds/plugins.json
+          cat > $GITHUB_WORKSPACE/builds/repo.json <<EOF
+          {
+            "name": "FlixPlay",
+            "iconUrl": "https://www.google.com/s2/favicons?domain=flixplay.site.je&sz=256",
+            "description": "Movies and series from flixplay.site.je (testing plugin)",
+            "manifestVersion": 1,
+            "pluginLists": ["$REPO_BASE_URL/plugins.json"]
+          }
+          EOF
 
       - name: Push builds
         run: |
