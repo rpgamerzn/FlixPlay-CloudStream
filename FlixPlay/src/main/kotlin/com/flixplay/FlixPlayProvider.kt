@@ -22,10 +22,12 @@ import com.lagradost.cloudstream3.utils.AppUtils.toJson
 import com.lagradost.cloudstream3.TrailerData
 import com.lagradost.cloudstream3.newEpisode
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.net.URLEncoder
 import javax.crypto.Cipher
+import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.roundToInt
@@ -47,6 +49,9 @@ class FlixPlay : MainAPI() {
         "Referer" to "https://vidly.pro/",
         "Origin" to "https://vidly.pro",
     )
+    private val VIDROCK_KEY: ByteArray =
+        "7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f"
+            .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
     private var authCookie: String? = null
     private var authCookieAt: Long = 0L
@@ -206,6 +211,15 @@ class FlixPlay : MainAPI() {
                     embed.contains("vidly.pro") || embed.contains("filmu") ->
                         addVidly(embed, seen, subtitleCallback, callback)
 
+                    embed.contains("vidout.pages.dev") ->
+                        addFalcon(mediaId, isSeries, season, episode, seen, callback)
+
+                    embed.contains("vidbolt") ->
+                        addVidbolt(mediaId, isSeries, season, episode, seen, callback)
+
+                    embed.contains("vidrock") ->
+                        addVidrock(mediaId, isSeries, season, episode, seen, callback)
+
                     embed.contains("vidsrc") || embed.contains("vsembed") ->
                         addVidsrc(embed, seen, callback)
 
@@ -287,7 +301,9 @@ class FlixPlay : MainAPI() {
     }
 
     private fun qualityOf(quality: String?): Int {
-        val height = Regex("""(\d{3,4})""").find(quality ?: "")
+        val label = quality ?: ""
+        if (label.contains("4k", true) || label.contains("uhd", true)) return Qualities.P2160.value
+        val height = Regex("""(\d{3,4})""").find(label)
             ?.groupValues?.get(1)?.toIntOrNull() ?: return Qualities.Unknown.value
         return when {
             height >= 2160 -> Qualities.P2160.value
@@ -297,6 +313,154 @@ class FlixPlay : MainAPI() {
             height >= 360 -> Qualities.P360.value
             else -> Qualities.Unknown.value
         }
+    }
+
+    /**
+     * Falcon (vidout.pages.dev) publishes its resolvable HLS masters in a public
+     * GitHub repo instead of embedding them in the player page.
+     */
+    private suspend fun addFalcon(
+        mediaId: Int,
+        isSeries: Boolean,
+        season: Int,
+        episode: Int,
+        seen: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val url = if (isSeries) {
+            val text = app.get(
+                "https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main/hls/tv/$mediaId/S$season.json",
+                referer = "https://vidout.pages.dev/"
+            ).text
+            runCatching { parseJson<Map<String, String>>(text) }.getOrNull()
+                ?.get(episode.toString())
+                ?.trim()
+        } else {
+            app.get(
+                "https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main/hls/movie/$mediaId",
+                referer = "https://vidout.pages.dev/"
+            ).text.trim()
+        }
+        if (url.isNullOrBlank() || !url.startsWith("http") || !isPlayableUrl(url)) return
+        if (!seen.add(url)) return
+        callback(
+            newExtractorLink("FlixPlay", "Falcon", url, ExtractorLinkType.M3U8) {
+                this.referer = "https://vidout.pages.dev/"
+                this.headers = mapOf("Referer" to "https://vidout.pages.dev/")
+                this.quality = Qualities.Unknown.value
+            }
+        )
+    }
+
+    /**
+     * Vidbolt exposes its stream list via /api/resolve, guarded by a per-page
+     * token and by generic fetch-metadata headers that Cloudflare checks.
+     */
+    private suspend fun addVidbolt(
+        mediaId: Int,
+        isSeries: Boolean,
+        season: Int,
+        episode: Int,
+        seen: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val embedUrl = if (isSeries) {
+            "https://vidbolt.xyz/embed/tv/$mediaId/$season/$episode"
+        } else {
+            "https://vidbolt.xyz/embed/movie/$mediaId"
+        }
+        val page = app.get(embedUrl, referer = "$mainUrl/")
+        val token = Regex("""window\.__vbTok="([^"]+)"""")
+            .find(page.text)?.groupValues?.get(1) ?: return
+        val query = if (isSeries) {
+            "type=tv&id=$mediaId&season=$season&episode=$episode&hevc=0"
+        } else {
+            "type=movie&id=$mediaId&hevc=0"
+        }
+        val headers = mapOf(
+            "x-vb-token" to token,
+            "sec-fetch-site" to "same-origin",
+            "sec-fetch-mode" to "cors",
+            "sec-fetch-dest" to "empty",
+            "accept" to "*/*",
+            "Referer" to embedUrl,
+        )
+        val text = app.get(
+            "https://vidbolt.xyz/api/resolve?$query",
+            headers = headers,
+            referer = embedUrl
+        ).text
+        val data = runCatching { parseJson<VidboltResponse>(text) }.getOrNull() ?: return
+        for (source in data.stream?.sources.orEmpty()) {
+            val url = source.url ?: continue
+            if (!seen.add(url)) continue
+            val language = source.language?.takeIf { it.isNotBlank() }
+            val quality = source.quality?.takeIf { it.isNotBlank() }
+            val label = listOfNotNull("Vidbolt", language, quality).joinToString(" · ")
+            val type = if (
+                source.kind.equals("hls", true) || url.contains(".m3u8", true)
+            ) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            callback(
+                newExtractorLink("FlixPlay", label, url, type) {
+                    this.referer = "https://vidbolt.xyz/"
+                    this.headers = mapOf("Referer" to "https://vidbolt.xyz/")
+                    this.quality = qualityOf(quality)
+                }
+            )
+        }
+    }
+
+    /**
+     * Vidrock returns per-server AES-GCM encrypted HLS URLs from its JSON API.
+     */
+    private suspend fun addVidrock(
+        mediaId: Int,
+        isSeries: Boolean,
+        season: Int,
+        episode: Int,
+        seen: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val path = if (isSeries) "tv/$mediaId/$season/$episode" else "movie/$mediaId"
+        val referer = if (isSeries) {
+            "https://vidrock.to/tv/$mediaId/$season/$episode"
+        } else {
+            "https://vidrock.to/movie/$mediaId"
+        }
+        val text = app.get("https://vidrock.net/api/$path", referer = referer).text
+        val sources = runCatching { parseJson<Map<String, VidrockSource>>(text) }.getOrNull() ?: return
+        for ((name, source) in sources) {
+            val encrypted = source.url?.takeIf { it.isNotBlank() } ?: continue
+            val url = runCatching { decodeVidrockUrl(encrypted) }.getOrNull() ?: continue
+            if (!seen.add(url)) continue
+            val language = source.language?.takeIf { it.isNotBlank() }
+            val label = listOfNotNull("Vidrock $name", language).joinToString(" · ")
+            callback(
+                newExtractorLink("FlixPlay", label, url, ExtractorLinkType.M3U8) {
+                    this.referer = "https://vidrock.to/"
+                    this.quality = qualityOf(
+                        Regex("""/(\d{3,4})/""").find(url)?.groupValues?.get(1)
+                    )
+                }
+            )
+        }
+    }
+
+    private fun decodeVidrockUrl(encoded: String): String {
+        val raw = android.util.Base64.decode(
+            encoded,
+            android.util.Base64.URL_SAFE or
+                    android.util.Base64.NO_PADDING or
+                    android.util.Base64.NO_WRAP
+        )
+        if (raw.size <= 12) error("Invalid Vidrock payload")
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(
+            Cipher.DECRYPT_MODE,
+            SecretKeySpec(VIDROCK_KEY, "AES"),
+            GCMParameterSpec(128, raw, 0, 12)
+        )
+        return String(cipher.doFinal(raw, 12, raw.size - 12), Charsets.UTF_8)
     }
 
     /**
@@ -749,5 +913,33 @@ class FlixPlay : MainAPI() {
 
     data class VidlySubtitles(
         val subtitles: List<VidlySubtitle>? = null,
+    )
+
+    // --- Vidbolt resolve API ---
+
+    data class VidboltResponse(
+        val stream: VidboltStream? = null,
+        val error: String? = null,
+    )
+
+    data class VidboltStream(
+        val server: String? = null,
+        val sources: List<VidboltSource>? = null,
+    )
+
+    data class VidboltSource(
+        val url: String? = null,
+        val kind: String? = null,
+        val quality: String? = null,
+        val language: String? = null,
+    )
+
+    // --- Vidrock API (each url is an AES-GCM blob) ---
+
+    data class VidrockSource(
+        val url: String? = null,
+        val language: String? = null,
+        val flag: String? = null,
+        val type: String? = null,
     )
 }

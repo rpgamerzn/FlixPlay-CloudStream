@@ -3,7 +3,7 @@ plugins {
 }
 
 cloudstream {
-    version = 4
+    version = 5
     description = "Movies and series from flixplay.site.je"
     language = "en"
     authors = listOf("rpgamerzn")
