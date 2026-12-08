@@ -363,7 +363,7 @@ class FlixPlay : MainAPI() {
             parseJson<GdMirrorApi>(app.get(apiUrl, referer = embedUrl).text)
         }.getOrNull()?.data.orEmpty()
 
-        for (file in files.take(3)) {
+        for (file in files.take(2)) {
             val slug = file.fileslug ?: continue
             val release = releaseTag(file.filename)
             val evid = app.get("$playerBase/evid/$slug", referer = "$playerBase/")
