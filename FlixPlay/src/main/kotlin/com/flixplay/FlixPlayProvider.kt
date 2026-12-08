@@ -211,6 +211,9 @@ class FlixPlay : MainAPI() {
                     embed.contains("vidly.pro") || embed.contains("filmu") ->
                         addVidly(embed, seen, subtitleCallback, callback)
 
+                    embed.contains("modiplay") || embed.contains("vsembed.com") ->
+                        addCineverse(embed, seen, subtitleCallback, callback)
+
                     embed.contains("vidout.pages.dev") ->
                         addFalcon(mediaId, isSeries, season, episode, seen, callback)
 
@@ -312,6 +315,61 @@ class FlixPlay : MainAPI() {
             height >= 480 -> Qualities.P480.value
             height >= 360 -> Qualities.P360.value
             else -> Qualities.Unknown.value
+        }
+    }
+
+    /**
+     * Cineverse/GD Mirror front a vsembed.com player whose JSON API exposes the
+     * direct MP4 download tiers plus the subtitle tracks.
+     */
+    private suspend fun addCineverse(
+        embedUrl: String,
+        seen: MutableSet<String>,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val token = Regex("""vsembed\.com/([A-Za-z0-9]{3,32})""")
+            .find(embedUrl)?.groupValues?.get(1)
+            ?: Regex("""vsembed\.com/([A-Za-z0-9]{3,32})""")
+                .find(app.get(embedUrl, referer = "$mainUrl/").text)?.groupValues?.get(1)
+            ?: return
+        val origin = "https://vsembed.com"
+        val playerUrl = "$origin/$token"
+        val headers = mapOf(
+            "Referer" to playerUrl,
+            "Origin" to origin,
+            "accept" to "application/json",
+        )
+        runCatching {
+            parseJson<VsembedStream>(
+                app.get("$origin/api/stream?s=$token&ld=1", headers = headers, referer = playerUrl).text
+            )
+        }.getOrNull()?.data?.subtitles.orEmpty().forEach { sub ->
+            val subUrl = sub.url ?: return@forEach
+            subtitleCallback(SubtitleFile(sub.label ?: sub.lang ?: "English", subUrl))
+        }
+        val tiers = runCatching {
+            parseJson<VsembedTiers>(
+                app.get("$origin/api/download/tiers?s=$token", headers = headers, referer = playerUrl).text
+            )
+        }.getOrNull()?.data?.tiers.orEmpty()
+        for (tier in tiers) {
+            val label = tier.label ?: tier.file ?: continue
+            val url = runCatching {
+                app.get(
+                    "$origin/api/download/get?s=$token&t=${URLEncoder.encode(label, "UTF-8")}",
+                    headers = headers,
+                    referer = playerUrl,
+                    allowRedirects = false
+                ).headers["Location"]
+            }.getOrNull()?.takeIf { it.startsWith("http") } ?: continue
+            if (!seen.add(url)) continue
+            callback(
+                newExtractorLink("FlixPlay", "Cineverse · $label", url, ExtractorLinkType.VIDEO) {
+                    this.referer = "$origin/"
+                    this.quality = qualityOf(label)
+                }
+            )
         }
     }
 
@@ -941,5 +999,34 @@ class FlixPlay : MainAPI() {
         val language: String? = null,
         val flag: String? = null,
         val type: String? = null,
+    )
+
+    // --- vsembed.com (Cineverse / GD Mirror) ---
+
+    data class VsembedStream(
+        val data: VsembedStreamData? = null,
+    )
+
+    data class VsembedStreamData(
+        val subtitles: List<VsembedSubtitle>? = null,
+    )
+
+    data class VsembedSubtitle(
+        val url: String? = null,
+        val label: String? = null,
+        val lang: String? = null,
+    )
+
+    data class VsembedTiers(
+        val data: VsembedTierData? = null,
+    )
+
+    data class VsembedTierData(
+        val tiers: List<VsembedTier>? = null,
+    )
+
+    data class VsembedTier(
+        val file: String? = null,
+        val label: String? = null,
     )
 }
