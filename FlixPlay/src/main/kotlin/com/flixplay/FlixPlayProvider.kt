@@ -32,6 +32,8 @@ import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.roundToInt
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.ResponseBody.Companion.toResponseBody
 
 class FlixPlay : MainAPI() {
@@ -368,19 +370,20 @@ class FlixPlay : MainAPI() {
             val sid = Regex("""const sid\s*=\s*"([^"]+)"""")
                 .find(evid.text)?.groupValues?.get(1) ?: continue
             val helper = runCatching {
+                val form = "sid=" + URLEncoder.encode(sid, "UTF-8") +
+                        "&UserFavSite=" +
+                        "&currentDomain=" +
+                        URLEncoder.encode("[\"pro.theneozen.com\"]", "UTF-8")
                 parseJson<GdMirrorHelper>(
                     app.post(
                         "$playerBase/embedhelper2.php",
                         headers = mapOf(
                             "Referer" to evid.url,
                             "Origin" to playerBase,
-                            "Content-Type" to "application/x-www-form-urlencoded",
                         ),
                         referer = evid.url,
-                        data = mapOf(
-                            "sid" to sid,
-                            "UserFavSite" to "",
-                            "currentDomain" to "[\"pro.theneozen.com\"]",
+                        requestBody = form.toRequestBody(
+                            "application/x-www-form-urlencoded".toMediaTypeOrNull()
                         ),
                     ).text
                 )
@@ -419,19 +422,15 @@ class FlixPlay : MainAPI() {
         val headers = mapOf(
             "Referer" to embed,
             "Origin" to "https://vidara.to",
-            "Content-Type" to "application/json",
         )
+        val payload = "{\"filecode\":\"$code\",\"device\":\"web\",\"codecs\":[\"h265\"]}"
         val data = runCatching {
             parseJson<VidaraStream>(
                 app.post(
                     "https://vidara.to/api/stream",
                     headers = headers,
                     referer = embed,
-                    json = mapOf(
-                        "filecode" to code,
-                        "device" to "web",
-                        "codecs" to listOf("h265"),
-                    ),
+                    requestBody = payload.toRequestBody("application/json".toMediaTypeOrNull()),
                 ).text
             )
         }.getOrNull() ?: return
