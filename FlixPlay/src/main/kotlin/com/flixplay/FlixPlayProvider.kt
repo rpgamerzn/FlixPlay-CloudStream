@@ -29,6 +29,8 @@ import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 import kotlin.math.roundToInt
+import okhttp3.Interceptor
+import okhttp3.ResponseBody.Companion.toResponseBody
 
 class FlixPlay : MainAPI() {
     override var mainUrl = "https://flixplay.site.je"
@@ -41,6 +43,10 @@ class FlixPlay : MainAPI() {
     private val imageBase = "https://image.tmdb.org/t/p/w500"
     private val backdropBase = "https://image.tmdb.org/t/p/w1280"
     private val VIDLY_KEY = "vY7#qL2!mZ9@wK4$".toByteArray(Charsets.UTF_8)
+    private val VIDLY_HEADERS = mapOf(
+        "Referer" to "https://vidly.pro/",
+        "Origin" to "https://vidly.pro",
+    )
 
     private var authCookie: String? = null
     private var authCookieAt: Long = 0L
@@ -234,6 +240,7 @@ class FlixPlay : MainAPI() {
             callback(
                 newExtractorLink("FlixPlay", stream.label ?: "Vidly", url) {
                     this.referer = "https://vidly.pro/"
+                    this.headers = VIDLY_HEADERS
                     this.quality = qualityOf(stream.quality)
                 }
             )
@@ -250,6 +257,7 @@ class FlixPlay : MainAPI() {
                 callback(
                     newExtractorLink("FlixPlay", "Vidly", direct) {
                         this.referer = "https://vidly.pro/"
+                        this.headers = VIDLY_HEADERS
                         this.quality = Qualities.Unknown.value
                     }
                 )
@@ -413,7 +421,9 @@ class FlixPlay : MainAPI() {
         val html = res.text
 
         val direct = Regex("""https?://[^"'\\\s]+?\.(?:m3u8|mp4)[^"'\\\s]*""")
-            .findAll(html).map { it.value }.toList()
+            .findAll(html).map { it.value }
+            .filter { isPlayableUrl(it) }
+            .toList()
         if (direct.isNotEmpty()) {
             direct.forEach { addLink(it, label, res.url, seen, callback) }
             return
@@ -432,13 +442,117 @@ class FlixPlay : MainAPI() {
         seen: MutableSet<String>,
         callback: (ExtractorLink) -> Unit
     ) {
+        if (!isPlayableUrl(url)) return
         if (!seen.add(url)) return
         callback(
-            newExtractorLink(label, label, url) {
+            newExtractorLink("FlixPlay", label, url) {
                 this.referer = referer
                 this.quality = Qualities.Unknown.value
             }
         )
+    }
+
+    /** Reject placeholder URLs such as ".../media/{id}/index.m3u8?api_key=...". */
+    private fun isPlayableUrl(url: String): Boolean {
+        if (!url.startsWith("http")) return false
+        if (url.contains("{") || url.contains("}") || url.contains("...")) return false
+        val host = runCatching { java.net.URI(url).host }.getOrNull()
+        return !host.isNullOrBlank() && host.contains(".")
+    }
+
+    /**
+     * CloudStream uses OkHttp for playback when this is non-null. Besides forcing
+     * the CDN referer on every manifest/segment request, it rewrites the HLS
+     * master playlist so the audio renditions carry a LANGUAGE attribute —
+     * otherwise the player labels every track "Und".
+     */
+    override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
+        val referer = extractorLink.referer
+        val origin = runCatching {
+            val uri = java.net.URI(referer)
+            "${uri.scheme}://${uri.host}"
+        }.getOrNull()
+
+        return Interceptor { chain ->
+            val request = chain.request().newBuilder().apply {
+                if (referer.isNotBlank()) header("Referer", referer)
+                if (!origin.isNullOrBlank()) header("Origin", origin)
+            }.build()
+
+            val response = chain.proceed(request)
+            val body = response.body
+            val isPlaylist = request.method == "GET" &&
+                    request.url.toString().contains(".m3u8", ignoreCase = true)
+            if (!isPlaylist || body == null) return@Interceptor response
+
+            val text = runCatching { body.string() }.getOrNull() ?: return@Interceptor response
+            val fixed = nameAudioLanguages(text)
+            if (fixed == text) return@Interceptor response
+
+            response.newBuilder()
+                .body(fixed.toResponseBody(body.contentType()))
+                .header("Content-Length", fixed.toByteArray(Charsets.UTF_8).size.toString())
+                .build()
+        }
+    }
+
+    private fun nameAudioLanguages(playlist: String): String {
+        if (!playlist.contains("#EXT-X-MEDIA") || !playlist.contains("TYPE=AUDIO")) return playlist
+        return playlist.lineSequence().joinToString("\n") { line ->
+            if (!line.startsWith("#EXT-X-MEDIA") || !line.contains("TYPE=AUDIO")) {
+                return@joinToString line
+            }
+            if (line.contains("LANGUAGE=")) return@joinToString line
+            val name = Regex("""NAME="([^"]+)"""").find(line)?.groupValues?.get(1)
+                ?: return@joinToString line
+            val code = languageCode(name) ?: return@joinToString line
+            "$line,LANGUAGE=\"$code\""
+        }
+    }
+
+    private fun languageCode(name: String): String? {
+        val n = name.trim().lowercase()
+        return when {
+            n.startsWith("english") -> "en"
+            n.startsWith("hindi") -> "hi"
+            n.startsWith("french") -> "fr"
+            n.startsWith("spanish") -> if (n.contains("latin")) "es-419" else "es"
+            n.startsWith("portuguese") -> if (n.contains("brazil")) "pt-BR" else "pt"
+            n.startsWith("tamil") -> "ta"
+            n.startsWith("telugu") -> "te"
+            n.startsWith("kannada") -> "kn"
+            n.startsWith("malayalam") -> "ml"
+            n.startsWith("bengali") -> "bn"
+            n.startsWith("marathi") -> "mr"
+            n.startsWith("gujarati") -> "gu"
+            n.startsWith("punjabi") -> "pa"
+            n.startsWith("urdu") -> "ur"
+            n.startsWith("arabic") -> "ar"
+            n.startsWith("german") -> "de"
+            n.startsWith("italian") -> "it"
+            n.startsWith("japanese") -> "ja"
+            n.startsWith("korean") -> "ko"
+            n.startsWith("chinese") -> "zh"
+            n.startsWith("russian") -> "ru"
+            n.startsWith("turkish") -> "tr"
+            n.startsWith("dutch") -> "nl"
+            n.startsWith("polish") -> "pl"
+            n.startsWith("thai") -> "th"
+            n.startsWith("indonesian") -> "id"
+            n.startsWith("vietnamese") -> "vi"
+            n.startsWith("filipino") || n.startsWith("tagalog") -> "tl"
+            n.startsWith("swedish") -> "sv"
+            n.startsWith("norwegian") -> "no"
+            n.startsWith("danish") -> "da"
+            n.startsWith("finnish") -> "fi"
+            n.startsWith("greek") -> "el"
+            n.startsWith("hebrew") -> "he"
+            n.startsWith("czech") -> "cs"
+            n.startsWith("hungarian") -> "hu"
+            n.startsWith("romanian") -> "ro"
+            n.startsWith("ukrainian") -> "uk"
+            else -> null
+        }
     }
 
     private fun decodeServerUrl(data: String?): String? {
