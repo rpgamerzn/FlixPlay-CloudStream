@@ -353,10 +353,12 @@ class FlixPlay : MainAPI() {
             val key = match.groupValues[1].hexToBytes()
             val iv = match.groupValues[2].hexToBytes()
             val encrypted = match.groupValues[3].hexToBytes()
-            val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+            val cipher = Cipher.getInstance("AES/CBC/NoPadding")
             cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(iv))
             val decrypted = cipher.doFinal(encrypted)
-            val value = decrypted.joinToString("") { "%02x".format(it) }
+            val value = decrypted.joinToString("") {
+                (it.toInt() and 0xFF).toString(16).padStart(2, '0')
+            }
             authCookie = "__test=$value"
             authCookieAt = now
             authCookie
