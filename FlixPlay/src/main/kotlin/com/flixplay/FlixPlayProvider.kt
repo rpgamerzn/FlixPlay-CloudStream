@@ -707,13 +707,16 @@ class FlixPlay : MainAPI() {
                     request.url.toString().contains(".m3u8", ignoreCase = true)
             if (!isPlaylist || body == null) return@Interceptor response
 
-            val text = runCatching { body.string() }.getOrNull() ?: return@Interceptor response
+            // The body is single-shot: once read it cannot be handed back to the
+            // player, so always rebuild the response even when nothing was edited.
+            val text = runCatching { body.string() }.getOrNull()
+                ?: return@Interceptor response
             val fixed = nameAudioLanguages(text)
-            if (fixed == text) return@Interceptor response
+            val bytes = fixed.toByteArray(Charsets.UTF_8)
 
             response.newBuilder()
-                .body(fixed.toResponseBody(body.contentType()))
-                .header("Content-Length", fixed.toByteArray(Charsets.UTF_8).size.toString())
+                .body(bytes.toResponseBody(body.contentType()))
+                .header("Content-Length", bytes.size.toString())
                 .build()
         }
     }
