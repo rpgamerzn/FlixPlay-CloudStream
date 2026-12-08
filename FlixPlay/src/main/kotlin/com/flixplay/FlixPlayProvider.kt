@@ -264,8 +264,19 @@ class FlixPlay : MainAPI() {
             val url = stream.url ?: continue
             if (!seen.add(url)) continue
             added = true
+            // Bingr/Vidly URLs are often ".../m/<token>?f=.m3u8", so the HLS
+            // marker is only in the query. Without an explicit type CloudStream
+            // infers VIDEO from the path and feeds the manifest to the MP4
+            // extractor, which fails with PARSING_CONTAINER_UNSUPPORTED (3003).
+            val isHls = stream.type?.equals("hls", true) == true ||
+                    url.contains(".m3u8", true)
             callback(
-                newExtractorLink("FlixPlay", stream.label ?: "Vidly", url) {
+                newExtractorLink(
+                    "FlixPlay",
+                    stream.label ?: "Vidly",
+                    url,
+                    if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                ) {
                     this.referer = "https://vidly.pro/"
                     this.headers = VIDLY_HEADERS
                     this.quality = qualityOf(stream.quality)
@@ -282,7 +293,12 @@ class FlixPlay : MainAPI() {
             val direct = Regex("""https?://[^"'\\\s]+?\.m3u8[^"'\\\s]*""").find(html)?.value
             if (direct != null && seen.add(direct)) {
                 callback(
-                    newExtractorLink("FlixPlay", "Vidly", direct) {
+                    newExtractorLink(
+                        "FlixPlay",
+                        "Vidly",
+                        direct,
+                        ExtractorLinkType.M3U8
+                    ) {
                         this.referer = "https://vidly.pro/"
                         this.headers = VIDLY_HEADERS
                         this.quality = Qualities.Unknown.value
@@ -827,8 +843,16 @@ class FlixPlay : MainAPI() {
     ) {
         if (!isPlayableUrl(url)) return
         if (!seen.add(url)) return
+        // Some CDNs hide the HLS marker in the query (".../token?f=.m3u8");
+        // relying on CloudStream's path-based inference would send it to the
+        // MP4 extractor and produce a 3003 container error.
+        val type = if (url.contains(".m3u8", true) || url.contains("format=m3u8", true)) {
+            ExtractorLinkType.M3U8
+        } else {
+            ExtractorLinkType.VIDEO
+        }
         callback(
-            newExtractorLink("FlixPlay", label, url) {
+            newExtractorLink("FlixPlay", label, url, type) {
                 this.referer = referer
                 this.quality = Qualities.Unknown.value
             }
