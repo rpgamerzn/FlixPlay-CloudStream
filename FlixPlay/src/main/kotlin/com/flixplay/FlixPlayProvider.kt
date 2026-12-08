@@ -211,8 +211,16 @@ class FlixPlay : MainAPI() {
                     embed.contains("vidly.pro") || embed.contains("filmu") ->
                         addVidly(embed, seen, subtitleCallback, callback)
 
-                    embed.contains("modiplay") || embed.contains("vsembed.com") ->
-                        addCineverse(embed, seen, subtitleCallback, callback)
+                    embed.contains("iqsmartgames") || embed.contains("theneozen") ->
+                        addGdMirror(
+                            embed,
+                            isSeries,
+                            season,
+                            episode,
+                            seen,
+                            subtitleCallback,
+                            callback
+                        )
 
                     embed.contains("vidout.pages.dev") ->
                         addFalcon(mediaId, isSeries, season, episode, seen, callback)
@@ -319,58 +327,192 @@ class FlixPlay : MainAPI() {
     }
 
     /**
-     * Cineverse/GD Mirror front a vsembed.com player whose JSON API exposes the
-     * direct MP4 download tiers plus the subtitle tracks.
+     * GD Mirror (streams.iqsmartgames.com) wraps several third-party hosts.
+     * Its helper endpoint returns short codes for Vidara (HLS) and StreamHG
+     * (packed JW Player config). Both are resolved to real HLS masters here.
      */
-    private suspend fun addCineverse(
+    private suspend fun addGdMirror(
         embedUrl: String,
+        isSeries: Boolean,
+        season: Int,
+        episode: Int,
         seen: MutableSet<String>,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val token = Regex("""vsembed\.com/([A-Za-z0-9]{3,32})""")
-            .find(embedUrl)?.groupValues?.get(1)
-            ?: Regex("""vsembed\.com/([A-Za-z0-9]{3,32})""")
-                .find(app.get(embedUrl, referer = "$mainUrl/").text)?.groupValues?.get(1)
-            ?: return
-        val origin = "https://vsembed.com"
-        val playerUrl = "$origin/$token"
-        val headers = mapOf(
-            "Referer" to playerUrl,
-            "Origin" to origin,
-            "accept" to "application/json",
-        )
-        runCatching {
-            parseJson<VsembedStream>(
-                app.get("$origin/api/stream?s=$token&ld=1", headers = headers, referer = playerUrl).text
-            )
-        }.getOrNull()?.data?.subtitles.orEmpty().forEach { sub ->
-            val subUrl = sub.url ?: return@forEach
-            subtitleCallback(SubtitleFile(sub.label ?: sub.lang ?: "English", subUrl))
+        val page = app.get(embedUrl, referer = "$mainUrl/")
+        val html = page.text
+
+        fun config(name: String): String? =
+            Regex("""$name\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
+
+        val id = config("FinalID") ?: return
+        val idType = config("idType") ?: "tmdbid"
+        val key = config("myKey") ?: return
+        val apiBase = config("api_url") ?: "https://streams.theneozen.com"
+        val playerBase = config("player_base") ?: "https://pro.theneozen.com"
+
+        val apiUrl = if (isSeries) {
+            "$apiBase/myseriesapi?$idType=$id&season=$season&epname=$episode&key=$key"
+        } else {
+            "$apiBase/mymovieapi?$idType=$id&key=$key"
         }
-        val tiers = runCatching {
-            parseJson<VsembedTiers>(
-                app.get("$origin/api/download/tiers?s=$token", headers = headers, referer = playerUrl).text
-            )
-        }.getOrNull()?.data?.tiers.orEmpty()
-        for (tier in tiers) {
-            val label = tier.label ?: tier.file ?: continue
-            val url = runCatching {
-                app.get(
-                    "$origin/api/download/get?s=$token&t=${URLEncoder.encode(label, "UTF-8")}",
-                    headers = headers,
-                    referer = playerUrl,
-                    allowRedirects = false
-                ).headers["Location"]
-            }.getOrNull()?.takeIf { it.startsWith("http") } ?: continue
-            if (!seen.add(url)) continue
-            callback(
-                newExtractorLink("FlixPlay", "Cineverse · $label", url, ExtractorLinkType.VIDEO) {
-                    this.referer = "$origin/"
-                    this.quality = qualityOf(label)
+        val files = runCatching {
+            parseJson<GdMirrorApi>(app.get(apiUrl, referer = embedUrl).text)
+        }.getOrNull()?.data.orEmpty()
+
+        for (file in files.take(3)) {
+            val slug = file.fileslug ?: continue
+            val release = releaseTag(file.filename)
+            val evid = app.get("$playerBase/evid/$slug", referer = "$playerBase/")
+            val sid = Regex("""const sid\s*=\s*"([^"]+)"""")
+                .find(evid.text)?.groupValues?.get(1) ?: continue
+            val helper = runCatching {
+                parseJson<GdMirrorHelper>(
+                    app.post(
+                        "$playerBase/embedhelper2.php",
+                        headers = mapOf(
+                            "Referer" to evid.url,
+                            "Origin" to playerBase,
+                            "Content-Type" to "application/x-www-form-urlencoded",
+                        ),
+                        referer = evid.url,
+                        data = mapOf(
+                            "sid" to sid,
+                            "UserFavSite" to "",
+                            "currentDomain" to "[\"pro.theneozen.com\"]",
+                        ),
+                    ).text
+                )
+            }.getOrNull() ?: continue
+            val codes = runCatching {
+                parseJson<Map<String, String>>(
+                    String(
+                        android.util.Base64.decode(helper.mresult ?: "", android.util.Base64.DEFAULT),
+                        Charsets.UTF_8
+                    )
+                )
+            }.getOrNull().orEmpty()
+
+            for ((codeKey, code) in codes) {
+                val source = helper.sources?.get(codeKey)
+                val friendly = source?.friendlyName ?: codeKey
+                when {
+                    friendly.contains("vidara", true) || codeKey == "vdr" ->
+                        addVidara(code, release, seen, subtitleCallback, callback)
+
+                    friendly.contains("streamhg", true) || codeKey == "smwh" ->
+                        addStreamHg(source?.siteUrl, code, release, seen, callback)
                 }
-            )
+            }
         }
+    }
+
+    private suspend fun addVidara(
+        code: String,
+        release: String?,
+        seen: MutableSet<String>,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val embed = "https://vidara.to/e/$code"
+        val headers = mapOf(
+            "Referer" to embed,
+            "Origin" to "https://vidara.to",
+            "Content-Type" to "application/json",
+        )
+        val data = runCatching {
+            parseJson<VidaraStream>(
+                app.post(
+                    "https://vidara.to/api/stream",
+                    headers = headers,
+                    referer = embed,
+                    json = mapOf(
+                        "filecode" to code,
+                        "device" to "web",
+                        "codecs" to listOf("h265"),
+                    ),
+                ).text
+            )
+        }.getOrNull() ?: return
+        val url = data.streaming_url ?: return
+        if (!isPlayableUrl(url)) return
+        data.subtitles.orEmpty().forEach { sub ->
+            val subUrl = sub.file_path ?: return@forEach
+            subtitleCallback(SubtitleFile(sub.language ?: "English", subUrl))
+        }
+        if (!seen.add(url)) return
+        val label = listOfNotNull("GD Mirror", "vidara", release).joinToString(" · ")
+        callback(
+            newExtractorLink("FlixPlay", label, url, ExtractorLinkType.M3U8) {
+                this.referer = "https://vidara.to/"
+                this.headers = mapOf("Referer" to "https://vidara.to/")
+                this.quality = qualityOf(release)
+            }
+        )
+    }
+
+    private suspend fun addStreamHg(
+        siteUrl: String?,
+        code: String,
+        release: String?,
+        seen: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val embed = (siteUrl ?: "https://hanerix.com/e/").trimEnd('/') + "/" + code
+        val html = app.get(embed, referer = "https://pro.theneozen.com/").text
+        val unpacked = runCatching { unpackPacker(html) }.getOrNull() ?: html
+        val raw = Regex(""""hls\d*"\s*:\s*"([^"]+)"""")
+            .findAll(unpacked)
+            .map { it.groupValues[1].replace("\\/", "/") }
+            .firstOrNull { it.isNotBlank() }
+            ?: Regex("""https?://[^"'\\\s]+?\.m3u8[^"'\\\s]*""").find(unpacked)?.value
+            ?: return
+        val url = if (raw.startsWith("http")) raw else baseOf(embed) + raw
+        if (!isPlayableUrl(url) || !seen.add(url)) return
+        val label = listOfNotNull("GD Mirror", "streamhg", release).joinToString(" · ")
+        callback(
+            newExtractorLink("FlixPlay", label, url, ExtractorLinkType.M3U8) {
+                this.referer = embed
+                this.headers = mapOf("Referer" to embed)
+                this.quality = qualityOf(release)
+            }
+        )
+    }
+
+    /** Extracts the video title's quality/edition, e.g. "1080p BluRay". */
+    private fun releaseTag(filename: String?): String? {
+        if (filename.isNullOrBlank()) return null
+        val quality = Regex("""\b(2160p|1440p|1080p|720p|480p|360p|4k)\b""", RegexOption.IGNORE_CASE)
+            .find(filename)?.value
+        val edition = listOf("BluRay", "Bluray", "WEB-DL", "WEBRip", "HDTC", "HDCam", "HEVC")
+            .firstOrNull { filename.contains(it, true) }
+        return listOfNotNull(quality, edition).joinToString(" ").ifBlank { null }
+    }
+
+    /**
+     * Undoes the classic P.A.C.K.E.R. eval wrapper used by StreamHG. The
+     * decoded script contains the real HLS URLs that never appear in the raw
+     * (still packed) page.
+     */
+    private fun unpackPacker(html: String): String? {
+        val match = Regex(
+            """eval\(function\(p,a,c,k,e,d\)[\s\S]*?return p\}\('([\s\S]*?)',(\d+),(\d+),'([\s\S]*?)'\.split\('\|'\)\)\)"""
+        ).find(html) ?: return null
+        var payload = match.groupValues[1]
+        val base = match.groupValues[2].toIntOrNull() ?: return null
+        var count = match.groupValues[3].toIntOrNull() ?: return null
+        val words = match.groupValues[4].split('|')
+        while (count-- > 0) {
+            val word = words.getOrNull(count)
+            if (!word.isNullOrEmpty()) {
+                payload = payload.replace(
+                    Regex("""\b${count.toString(base)}\b"""),
+                    Regex.escapeReplacement(word)
+                )
+            }
+        }
+        return payload
     }
 
     /**
@@ -490,12 +632,32 @@ class FlixPlay : MainAPI() {
         for ((name, source) in sources) {
             val encrypted = source.url?.takeIf { it.isNotBlank() } ?: continue
             val url = runCatching { decodeVidrockUrl(encrypted) }.getOrNull() ?: continue
+            // Several Vidrock mirrors are frequently dead (Atlas' cdn2.ngcloud.app
+            // currently answers 502). Probe before handing a broken link to the
+            // player, otherwise it shows a network error instead of the next source.
+            val code = runCatching {
+                app.get(
+                    url,
+                    referer = "https://vidrock.to/",
+                    headers = mapOf(
+                        "Range" to "bytes=0-1",
+                        "Referer" to "https://vidrock.to/",
+                        "Origin" to "https://vidrock.to",
+                    ),
+                    timeout = 15
+                ).okhttpResponse.code
+            }.getOrNull()
+            if (code != null && code >= 400) continue
             if (!seen.add(url)) continue
             val language = source.language?.takeIf { it.isNotBlank() }
             val label = listOfNotNull("Vidrock $name", language).joinToString(" · ")
             callback(
                 newExtractorLink("FlixPlay", label, url, ExtractorLinkType.M3U8) {
                     this.referer = "https://vidrock.to/"
+                    this.headers = mapOf(
+                        "Referer" to "https://vidrock.to/",
+                        "Origin" to "https://vidrock.to",
+                    )
                     this.quality = qualityOf(
                         Regex("""/(\d{3,4})/""").find(url)?.groupValues?.get(1)
                     )
@@ -1004,32 +1166,37 @@ class FlixPlay : MainAPI() {
         val type: String? = null,
     )
 
-    // --- vsembed.com (Cineverse / GD Mirror) ---
+    // --- GD Mirror (streams.iqsmartgames.com / pro.theneozen.com) ---
 
-    data class VsembedStream(
-        val data: VsembedStreamData? = null,
+    data class GdMirrorApi(
+        val data: List<GdMirrorFile>? = null,
     )
 
-    data class VsembedStreamData(
-        val subtitles: List<VsembedSubtitle>? = null,
+    data class GdMirrorFile(
+        val filename: String? = null,
+        val fileslug: String? = null,
+        val fsize: String? = null,
     )
 
-    data class VsembedSubtitle(
-        val url: String? = null,
-        val label: String? = null,
-        val lang: String? = null,
+    data class GdMirrorHelper(
+        val mresult: String? = null,
+        val sources: Map<String, GdMirrorSource>? = null,
     )
 
-    data class VsembedTiers(
-        val data: VsembedTierData? = null,
+    data class GdMirrorSource(
+        val friendlyName: String? = null,
+        val siteUrl: String? = null,
     )
 
-    data class VsembedTierData(
-        val tiers: List<VsembedTier>? = null,
+    // --- Vidara direct HLS API ---
+
+    data class VidaraStream(
+        val streaming_url: String? = null,
+        val subtitles: List<VidaraSubtitle>? = null,
     )
 
-    data class VsembedTier(
-        val file: String? = null,
-        val label: String? = null,
+    data class VidaraSubtitle(
+        val file_path: String? = null,
+        val language: String? = null,
     )
 }
