@@ -40,6 +40,7 @@ class FlixPlay : MainAPI() {
 
     private val imageBase = "https://image.tmdb.org/t/p/w500"
     private val backdropBase = "https://image.tmdb.org/t/p/w1280"
+    private val VIDLY_KEY = "vY7#qL2!mZ9@wK4$".toByteArray(Charsets.UTF_8)
 
     private var authCookie: String? = null
     private var authCookieAt: Long = 0L
@@ -89,9 +90,19 @@ class FlixPlay : MainAPI() {
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val mediaId = url.substringBefore("|")
-        val apiType = url.substringAfter("|", "movie")
+        // CloudStream may pass us the raw "id|type" key or a fixed-up URL such as
+        // "https://flixplay.site.je/12345|movie". Extract the numeric id and type
+        // from either form so details never silently fall back to "Unknown".
+        val decodedUrl = runCatching { java.net.URLDecoder.decode(url, "UTF-8") }.getOrDefault(url)
+        val mediaId = Regex("""\d{1,9}""").find(decodedUrl)?.value
+            ?: error("Unable to parse media id from $url")
+        val apiType = if (
+            decodedUrl.contains("|tv", true) ||
+            decodedUrl.contains("/tv/", true) ||
+            decodedUrl.contains("/series/", true)
+        ) "tv" else "movie"
         val isSeries = apiType == "tv"
+        val canonicalUrl = "$mediaId|$apiType"
 
         val body = api("action=details&id=$mediaId&type=$apiType") ?: error("Unable to load details")
         val data = parseJson<DetailsResponse>(body)
@@ -110,7 +121,7 @@ class FlixPlay : MainAPI() {
 
         return if (isSeries) {
             val episodes = loadEpisodes(mediaId, data.seasons)
-            newTvSeriesLoadResponse(title, url, TvType.TvSeries, episodes) {
+            newTvSeriesLoadResponse(title, canonicalUrl, TvType.TvSeries, episodes) {
                 this.posterUrl = poster
                 this.backgroundPosterUrl = backdrop
                 this.year = year
@@ -125,7 +136,7 @@ class FlixPlay : MainAPI() {
         } else {
             newMovieLoadResponse(
                 title,
-                url,
+                canonicalUrl,
                 TvType.Movie,
                 LoadData(data.id ?: mediaId.toIntOrNull(), null, null, false).toJson()
             ) {
@@ -187,7 +198,7 @@ class FlixPlay : MainAPI() {
             runCatching {
                 when {
                     embed.contains("vidly.pro") || embed.contains("filmu") ->
-                        addVidly(embed, seen, callback)
+                        addVidly(embed, seen, subtitleCallback, callback)
 
                     embed.contains("vidsrc") || embed.contains("vsembed") ->
                         addVidsrc(embed, seen, callback)
@@ -202,17 +213,136 @@ class FlixPlay : MainAPI() {
     private suspend fun addVidly(
         embedUrl: String,
         seen: MutableSet<String>,
+        subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
         val res = app.get(embedUrl, referer = "$mainUrl/")
-        val stream = Regex("""https?://[^"'\\\s]+?\.m3u8[^"'\\\s]*""").find(res.text)?.value ?: return
-        if (!seen.add(stream)) return
-        callback(
-            newExtractorLink("FlixPlay", "Vidly", stream) {
-                this.referer = "https://vidly.pro/"
-                this.quality = Qualities.Unknown.value
+        val pageUrl = res.url
+        val html = res.text
+
+        var added = false
+
+        // Current Vidly builds no longer expose the .m3u8 in the HTML. The player
+        // config is shipped as an encrypted "v1." payload (AES-ish custom cipher)
+        // that decodes to JSON with the actual stream URLs.
+        val sealed = Regex("""v1\.[A-Za-z0-9_=-]+""").find(html)?.value
+        val sources = sealed?.let { runCatching { decodeVidlySealed(it) }.getOrNull() }
+        for (stream in sources?.streams.orEmpty()) {
+            val url = stream.url ?: continue
+            if (!seen.add(url)) continue
+            added = true
+            callback(
+                newExtractorLink("FlixPlay", stream.label ?: "Vidly", url) {
+                    this.referer = "https://vidly.pro/"
+                    this.quality = qualityOf(stream.quality)
+                }
+            )
+            stream.subtitles.orEmpty().forEach { sub ->
+                val subUrl = sub.url ?: return@forEach
+                subtitleCallback(SubtitleFile(sub.label ?: sub.lang ?: "English", subUrl))
             }
-        )
+        }
+
+        // Older Vidly players embedded the m3u8 directly in the page.
+        if (!added) {
+            val direct = Regex("""https?://[^"'\\\s]+?\.m3u8[^"'\\\s]*""").find(html)?.value
+            if (direct != null && seen.add(direct)) {
+                callback(
+                    newExtractorLink("FlixPlay", "Vidly", direct) {
+                        this.referer = "https://vidly.pro/"
+                        this.quality = Qualities.Unknown.value
+                    }
+                )
+            }
+        }
+
+        // Vidly also exposes subtitles keyed by tmdb id.
+        val info = Regex("""/(movie|tv)/(\d+)(?:/(\d+)/(\d+))?""").find(pageUrl) ?: return
+        val kind = info.groupValues[1]
+        val tmdb = info.groupValues[2]
+        val query = buildString {
+            append("kind=$kind&tmdb=$tmdb")
+            if (kind == "tv") {
+                append("&s=${info.groupValues.getOrNull(3)?.ifBlank { null } ?: "1"}")
+                append("&e=${info.groupValues.getOrNull(4)?.ifBlank { null } ?: "1"}")
+            }
+        }
+        val subs = runCatching {
+            parseJson<VidlySubtitles>(
+                app.get("https://vidly.pro/api/subtitles?$query", referer = pageUrl).text
+            )
+        }.getOrNull()
+        subs?.subtitles.orEmpty().forEach { sub ->
+            val subUrl = sub.url ?: return@forEach
+            subtitleCallback(SubtitleFile(sub.label ?: sub.lang ?: "English", subUrl))
+        }
+    }
+
+    private fun qualityOf(quality: String?): Int {
+        val height = Regex("""(\d{3,4})""").find(quality ?: "")
+            ?.groupValues?.get(1)?.toIntOrNull() ?: return Qualities.Unknown.value
+        return when {
+            height >= 2160 -> Qualities.P2160.value
+            height >= 1080 -> Qualities.P1080.value
+            height >= 720 -> Qualities.P720.value
+            height >= 480 -> Qualities.P480.value
+            height >= 360 -> Qualities.P360.value
+            else -> Qualities.Unknown.value
+        }
+    }
+
+    /**
+     * Decodes Vidly's "v1." sealed player payload into the JSON model.
+     * Port of the web player's custom 32-bit cipher (FNV-style key schedule
+     * followed by a per-byte XOR with a rolling value).
+     */
+    private fun decodeVidlySealed(sealed: String): VidlySealed? {
+        if (!sealed.startsWith("v1.")) return null
+        val raw = runCatching {
+            android.util.Base64.decode(
+                sealed.substring(3),
+                android.util.Base64.URL_SAFE or
+                        android.util.Base64.NO_PADDING or
+                        android.util.Base64.NO_WRAP
+            )
+        }.getOrNull() ?: return null
+        if (raw.size <= 12) return null
+
+        val nonce = raw.copyOfRange(0, 12)
+        val data = raw.copyOfRange(12, raw.size)
+
+        val schedule = IntArray(4)
+        for (i in 0 until 4) {
+            var h = 0x811c9dc5.toInt() xor (0x9e3779b9.toInt() * i)
+            for (c in VIDLY_KEY) h = (h xor (c.toInt() and 0xFF)) * 0x1000193
+            for (b in nonce) h = (h xor (b.toInt() and 0xFF)) * 0x1000193
+            schedule[i] = h
+        }
+
+        var n = schedule[0]
+        var s = schedule[1]
+        var l = schedule[2]
+        var a = schedule[3]
+        var r = 0
+        for (i in data.indices) {
+            if ((i and 3) == 0) {
+                val oldS = s
+                var e = n + oldS
+                n = oldS xor (oldS ushr 9)
+                s = l + (l shl 3)
+                l = (l shl 21) or (l ushr 11)
+                a += 1
+                e += a
+                l += e
+                r = e
+            }
+            val shift = (i and 3) * 8
+            data[i] = ((data[i].toInt() xor (r ushr shift)) and 0xFF).toByte()
+        }
+
+        return runCatching {
+            parseJson<VidlySealed>(String(data, Charsets.UTF_8))
+        }.getOrNull()
     }
 
     /**
@@ -224,25 +354,41 @@ class FlixPlay : MainAPI() {
         seen: MutableSet<String>,
         callback: (ExtractorLink) -> Unit
     ) {
-        val embed = app.get(embedUrl, referer = "$mainUrl/")
-        val embedHtml = embed.text
+        var page = app.get(embedUrl, referer = "$mainUrl/")
+        var html = page.text
 
-        val dataApi = Regex("""data-api=["']([^"']+)["']""").find(embedHtml)?.groupValues?.get(1) ?: return
-        val embedBase = baseOf(embed.url)
-        val gateUrl = if (dataApi.startsWith("http")) dataApi else embedBase + dataApi
+        // vidsrc.to wraps the actual player in an iframe (vidsrc.sh).
+        if (!html.contains("data-api")) {
+            val frame = Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.get(1)?.replace("&amp;", "&")
+            if (frame != null) {
+                val frameUrl = if (frame.startsWith("http")) frame else baseOf(page.url) + frame
+                page = app.get(frameUrl, referer = embedUrl)
+                html = page.text
+            }
+        }
 
-        val gateHtml = app.get(gateUrl, referer = embed.url).text
-        val innerUrl = Regex(""""src"\s*:\s*"([^"]+)"""").find(gateHtml)?.groupValues?.get(1) ?: return
-        val inner = app.get(innerUrl, referer = embed.url)
+        val dataApi = Regex("""data-api=["']([^"']+)["']""")
+            .find(html)?.groupValues?.get(1)?.replace("&amp;", "&") ?: return
+        val gateUrl = if (dataApi.startsWith("http")) dataApi else baseOf(page.url) + dataApi
+
+        val gateHtml = app.get(gateUrl, referer = page.url).text
+        val innerRaw = Regex(""""src"\s*:\s*"([^"]+)"""")
+            .find(gateHtml)?.groupValues?.get(1)
+            ?.replace("\\u0026", "&")?.replace("&amp;", "&") ?: return
+        val innerUrl = if (innerRaw.startsWith("http")) innerRaw else baseOf(page.url) + innerRaw
+        val inner = app.get(innerUrl, referer = page.url)
         val innerHtml = inner.text
 
         val playerPath = Regex(""""playerUrl"\s*:\s*"([^"]+)"""")
-            .find(innerHtml)?.groupValues?.get(1)?.replace("\\u0026", "&") ?: return
+            .find(innerHtml)?.groupValues?.get(1)
+            ?.replace("\\u0026", "&")?.replace("&amp;", "&") ?: return
         val playerUrl = if (playerPath.startsWith("http")) playerPath else baseOf(inner.url) + playerPath
 
         val playerHtml = app.get(playerUrl, referer = inner.url).text
         val streamApi = Regex(""""api"\s*:\s*"([^"]+)"""")
-            .find(playerHtml)?.groupValues?.get(1)?.replace("\\u0026", "&") ?: return
+            .find(playerHtml)?.groupValues?.get(1)
+            ?.replace("\\u0026", "&")?.replace("&amp;", "&") ?: return
         val token = Regex(""""apiToken"\s*:\s*"([^"]+)"""")
             .find(playerHtml)?.groupValues?.get(1) ?: return
 
@@ -456,5 +602,38 @@ class FlixPlay : MainAPI() {
         val icon: String? = null,
         val category: String? = null,
         val data: String? = null,
+    )
+
+    // --- Vidly sealed player payload ---
+
+    data class VidlySealed(
+        val provider: VidlyServer? = null,
+        val servers: List<VidlyServer>? = null,
+        val streams: List<VidlyStream>? = null,
+        val error: String? = null,
+    )
+
+    data class VidlyServer(
+        val id: String? = null,
+        val label: String? = null,
+        val tag: String? = null,
+    )
+
+    data class VidlyStream(
+        val url: String? = null,
+        val type: String? = null,
+        val quality: String? = null,
+        val label: String? = null,
+        val subtitles: List<VidlySubtitle>? = null,
+    )
+
+    data class VidlySubtitle(
+        val url: String? = null,
+        val lang: String? = null,
+        val label: String? = null,
+    )
+
+    data class VidlySubtitles(
+        val subtitles: List<VidlySubtitle>? = null,
     )
 }
