@@ -1,10 +1,10 @@
 [
     {
         "iconUrl": "https://www.google.com/s2/favicons?domain=flixplay.site.je&sz=256",
-        "fileHash": "sha256-d7f2325e5e49c080956ae51066889ebfb071c3efb99aa60f01b486cfeb6e1d74",
+        "fileHash": "sha256-a19e4d3343a9d9d4d0a8bca00d8beb79deab938306a250ff169750fa90d43cc8",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/rpgamerzn/FlixPlay-CloudStream",
-        "fileSize": 86972,
+        "fileSize": 86883,
         "status": 1,
         "language": "en",
         "authors": [
