@@ -1,10 +1,10 @@
 [
     {
         "iconUrl": "https://www.google.com/s2/favicons?domain=flixplay.site.je&sz=256",
-        "fileHash": "sha256-b53ec123a70411d090ae4636a67411293ca767ca75e60c2276b99444c826abad",
+        "fileHash": "sha256-6d82b352511e8ee60b5cad616a14a0e2181843cda4a90f62e6695126c05a5a55",
         "apiVersion": 1,
         "repositoryUrl": "https://github.com/rpgamerzn/FlixPlay-CloudStream",
-        "fileSize": 133039,
+        "fileSize": 136185,
         "status": 1,
         "language": "en",
         "authors": [
@@ -14,7 +14,7 @@
             "Movies",
             "Series"
         ],
-        "version": 10,
+        "version": 11,
         "internalName": "FlixPlay",
         "description": "Movies and series from flixplay.site.je",
         "url": "https://github.com/rpgamerzn/FlixPlay-CloudStream/raw/refs/heads/builds/FlixPlay.cs3",
