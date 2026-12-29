@@ -55,8 +55,28 @@ class FlixPlay : MainAPI() {
         "7f3e9c2a8b5d1f4e6a9c3b7d2e5f8a1c4b6d9e2f5a8c1b4d7e9f2a5c8b1d4e7f"
             .chunked(2).map { it.toInt(16).toByte() }.toByteArray()
 
+    private val WATCHOUT_RAW = "https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main"
+    private val VIDOUT_REFERER = "https://vidout.pages.dev/"
+    private val VIDOUT_HEADERS = mapOf(
+        "Referer" to VIDOUT_REFERER,
+        "Origin" to "https://vidout.pages.dev",
+    )
+    private val VIDRIFT_REFERER = "https://embed.vidrift.net/"
+    private val VIDRIFT_HEADERS = mapOf(
+        "Referer" to VIDRIFT_REFERER,
+        "Origin" to "https://embed.vidrift.net",
+    )
+    private val EV_DOMAIN_FALLBACK = "https://2zo6sb3myz7fapc.pixelstreama.biz"
+    private val ANDROID_UA = "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private val DIRECT_VIDEO_REGEX = Regex(
+        """\.(mp4|webm|ogg|ogv|mov|mkv|avi|flv|m4v|ts|mts|m2ts)(\?|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
     private var authCookie: String? = null
     private var authCookieAt: Long = 0L
+    private var cachedEvDomain: String? = null
+    private var cachedEvDomainAt: Long = 0L
 
     override val mainPage = mainPageOf(
         "movie" to "Popular Movies",
@@ -206,12 +226,25 @@ class FlixPlay : MainAPI() {
         val sources = runCatching { parseJson<StreamSourcesResponse>(body) }.getOrNull() ?: return false
 
         val seen = mutableSetOf<String>()
+        var falconTried = false
         for (server in sources.servers.orEmpty()) {
             val embed = decodeServerUrl(server.data) ?: continue
             runCatching {
                 when {
                     embed.contains("vidly.pro") || embed.contains("filmu") ->
-                        addVidly(embed, seen, subtitleCallback, callback)
+                        addVidly(
+                            embed,
+                            mediaId,
+                            isSeries,
+                            season,
+                            episode,
+                            seen,
+                            subtitleCallback,
+                            callback
+                        )
+
+                    embed.contains("modiplay.xyz") ->
+                        addCineverse(embed, seen, callback)
 
                     embed.contains("iqsmartgames") || embed.contains("theneozen") ->
                         addGdMirror(
@@ -224,8 +257,23 @@ class FlixPlay : MainAPI() {
                             callback
                         )
 
-                    embed.contains("vidout.pages.dev") ->
+                    embed.contains("vidout.pages.dev") -> if (!falconTried) {
+                        falconTried = true
                         addFalcon(mediaId, isSeries, season, episode, seen, callback)
+                    }
+
+                    embed.contains("vidrift.net") ->
+                        addVidrift(
+                            mediaId,
+                            isSeries,
+                            season,
+                            episode,
+                            "Vidrift",
+                            mutableSetOf(),
+                            seen,
+                            callback,
+                            stopAfterFirst = false
+                        )
 
                     embed.contains("vidbolt") ->
                         addVidbolt(mediaId, isSeries, season, episode, seen, callback)
@@ -245,102 +293,295 @@ class FlixPlay : MainAPI() {
 
     private suspend fun addVidly(
         embedUrl: String,
+        mediaId: Int,
+        isSeries: Boolean,
+        season: Int,
+        episode: Int,
         seen: MutableSet<String>,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        val res = app.get(embedUrl, referer = "$mainUrl/")
-        val pageUrl = res.url
-        val html = res.text
+        val kind = if (isSeries) "tv" else "movie"
+        val pageUrl = if (isSeries) {
+            "https://vidly.pro/tv/$mediaId/$season/$episode"
+        } else {
+            "https://vidly.pro/movie/$mediaId"
+        }
 
-        var added = false
+        val embedRes = runCatching { app.get(embedUrl, referer = "$mainUrl/") }.getOrNull()
+        var html = embedRes?.text.orEmpty()
 
-        // Current Vidly builds no longer expose the .m3u8 in the HTML. The player
-        // config is shipped as an encrypted "v1." payload (AES-ish custom cipher)
-        // that decodes to JSON with the actual stream URLs.
-        val sealed = Regex("""v1\.[A-Za-z0-9_=-]+""").find(html)?.value
-        val sources = sealed?.let { runCatching { decodeVidlySealed(it) }.getOrNull() }
-        for (stream in sources?.streams.orEmpty()) {
-            val url = stream.url ?: continue
-            if (!seen.add(url)) continue
-            added = true
-            // Bingr/Vidly URLs are often ".../m/<token>?f=.m3u8", so the HLS
-            // marker is only in the query. Without an explicit type CloudStream
-            // infers VIDEO from the path and feeds the manifest to the MP4
-            // extractor, which fails with PARSING_CONTAINER_UNSUPPORTED (3003).
-            val isHls = stream.type?.equals("hls", true) == true ||
-                    url.contains(".m3u8", true)
-            callback(
-                newExtractorLink(
-                    "FlixPlay",
-                    stream.label ?: "Vidly",
-                    url,
-                    if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = "https://vidly.pro/"
-                    this.headers = VIDLY_HEADERS
-                    this.quality = qualityOf(stream.quality)
-                }
-            )
-            stream.subtitles.orEmpty().forEach { sub ->
-                val subUrl = sub.url ?: return@forEach
-                subtitleCallback(SubtitleFile(sub.label ?: sub.lang ?: "English", subUrl))
+        // The Filmu embed renders the RSC payload with the short-lived token
+        // used by vidly.pro/api/sources. The vidly page itself carries it too.
+        var token = extractVidlyToken(html)
+        if (token == null) {
+            val vidlyHtml = runCatching { app.get(pageUrl, referer = embedUrl).text }.getOrNull()
+            if (vidlyHtml != null) {
+                token = extractVidlyToken(vidlyHtml)
+                html += "\n" + vidlyHtml
             }
         }
 
-        // Older Vidly players embedded the m3u8 directly in the page.
+        var added = false
+        val subSeen = mutableSetOf<String>()
+
+        suspend fun fetchProvider(provider: String): VidlySealed? {
+            val activeToken = token
+            if (activeToken.isNullOrBlank()) return null
+            val query = buildString {
+                append("kind=$kind&tmdb=$mediaId")
+                if (isSeries) append("&s=$season&e=$episode")
+                append("&provider=").append(URLEncoder.encode(provider, "UTF-8"))
+                append("&t=").append(URLEncoder.encode(activeToken, "UTF-8"))
+            }
+            val raw = runCatching {
+                app.get(
+                    "https://vidly.pro/api/sources?$query",
+                    headers = VIDLY_HEADERS,
+                    referer = pageUrl,
+                    timeout = 20
+                ).text.trim()
+            }.getOrNull() ?: return null
+            return runCatching { decodeVidlySealed(raw) }.getOrNull()
+        }
+
+        if (!token.isNullOrBlank()) {
+            val first = fetchProvider("")
+            val serverNames = mutableMapOf<String, String>()
+            first?.provider?.let { p ->
+                if (!p.id.isNullOrBlank()) serverNames[p.id] = p.label ?: p.id
+            }
+            first?.servers.orEmpty().forEach { srv ->
+                val id = srv.id ?: return@forEach
+                serverNames[id] = srv.label ?: id
+            }
+
+            val entries = mutableListOf<Pair<String, VidlyStream>>()
+            val firstProviderId = first?.provider?.id
+            first?.streams.orEmpty().forEach { stream ->
+                entries.add((firstProviderId?.let { serverNames[it] } ?: "Edge") to stream)
+            }
+            val providersToQuery = serverNames.keys.filter {
+                !(first?.streams.orEmpty().isNotEmpty() && it == firstProviderId)
+            }
+            for (providerId in providersToQuery) {
+                val data = fetchProvider(providerId) ?: continue
+                val label = serverNames[providerId] ?: data.provider?.label ?: providerId
+                data.streams.orEmpty().forEach { stream -> entries.add(label to stream) }
+            }
+
+            for ((providerLabel, stream) in entries) {
+                val url = stream.url?.trim()?.takeIf { isPlayableUrl(it) } ?: continue
+                val isHls = stream.type?.equals("hls", true) == true ||
+                        url.contains(".m3u8", true)
+                val qualityTexts = listOfNotNull(stream.quality) + stream.qualities.orEmpty()
+                val qualityHint = (qualityTexts.map { qualityHeight(it) } + qualityHeightFromUrl(url))
+                    .maxOrNull() ?: 0
+                val noRef = stream.noReferrer == true
+                val headers: Map<String, String> = if (noRef) emptyMap() else VIDLY_HEADERS
+                val ref = if (noRef) "" else "https://vidly.pro/"
+
+                val streamLabel = listOfNotNull(
+                    "Filmu",
+                    providerLabel,
+                    stream.label ?: stream.quality
+                ).distinct().joinToString(" · ")
+
+                if (isHls) {
+                    val probe = fetchHls(url, headers, ref, 20) ?: continue
+                    if (!isHdHls(probe, qualityHint)) continue
+                    if (!seen.add(url)) continue
+                    val height = if (probe.maxHeight > 0) probe.maxHeight else qualityHint
+                    callback(
+                        newExtractorLink("FlixPlay", streamLabel, url, ExtractorLinkType.M3U8) {
+                            this.referer = ref
+                            this.headers = headers
+                            this.quality = qualityForHeight(height)
+                        }
+                    )
+                    added = true
+                } else {
+                    if (qualityHint < 720) continue
+                    if (!seen.add(url)) continue
+                    callback(
+                        newExtractorLink("FlixPlay", streamLabel, url, ExtractorLinkType.VIDEO) {
+                            this.referer = ref
+                            this.headers = headers
+                            this.quality = qualityForHeight(qualityHint)
+                        }
+                    )
+                    added = true
+                }
+
+                stream.subtitles.orEmpty().forEach { sub ->
+                    val subUrl = sub.url ?: return@forEach
+                    if (subSeen.add(subUrl)) {
+                        subtitleCallback(SubtitleFile(sub.label ?: sub.lang ?: "English", subUrl))
+                    }
+                }
+            }
+        }
+
+        // Fallback for older Vidly pages that embed a sealed payload or raw m3u8.
         if (!added) {
-            val direct = Regex("""https?://[^"'\\\s]+?\.m3u8[^"'\\\s]*""").find(html)?.value
-            if (direct != null && seen.add(direct)) {
+            val sealed = Regex("""v1\.[A-Za-z0-9_=-]+""").find(html)?.value
+            val sources = sealed?.let { runCatching { decodeVidlySealed(it) }.getOrNull() }
+            for (stream in sources?.streams.orEmpty()) {
+                val url = stream.url ?: continue
+                val qualityTexts = listOfNotNull(stream.quality) + stream.qualities.orEmpty()
+                val height = qualityTexts.maxOfOrNull { qualityHeight(it) } ?: 0
+                if (height in 1..719) continue
+                if (!seen.add(url)) continue
+                val isHls = stream.type?.equals("hls", true) == true ||
+                        url.contains(".m3u8", true)
                 callback(
                     newExtractorLink(
                         "FlixPlay",
-                        "Vidly",
-                        direct,
-                        ExtractorLinkType.M3U8
+                        stream.label ?: "Vidly",
+                        url,
+                        if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
                     ) {
                         this.referer = "https://vidly.pro/"
                         this.headers = VIDLY_HEADERS
-                        this.quality = Qualities.Unknown.value
+                        this.quality = qualityForHeight(height)
                     }
                 )
             }
-        }
-
-        // Vidly also exposes subtitles keyed by tmdb id.
-        val info = Regex("""/(movie|tv)/(\d+)(?:/(\d+)/(\d+))?""").find(pageUrl) ?: return
-        val kind = info.groupValues[1]
-        val tmdb = info.groupValues[2]
-        val query = buildString {
-            append("kind=$kind&tmdb=$tmdb")
-            if (kind == "tv") {
-                append("&s=${info.groupValues.getOrNull(3)?.ifBlank { null } ?: "1"}")
-                append("&e=${info.groupValues.getOrNull(4)?.ifBlank { null } ?: "1"}")
+            if (sources?.streams.isNullOrEmpty()) {
+                val direct = Regex("""https?://[^"'\\\s]+?\.m3u8[^"'\\\s]*""").find(html)?.value
+                if (direct != null) {
+                    val probe = fetchHls(direct, VIDLY_HEADERS, "https://vidly.pro/", 20)
+                    if (probe != null && isHdHls(probe, 0) && seen.add(direct)) {
+                        callback(
+                            newExtractorLink("FlixPlay", "Vidly", direct, ExtractorLinkType.M3U8) {
+                                this.referer = "https://vidly.pro/"
+                                this.headers = VIDLY_HEADERS
+                                this.quality = qualityForHeight(probe.maxHeight)
+                            }
+                        )
+                    }
+                }
             }
-        }
-        val subs = runCatching {
-            parseJson<VidlySubtitles>(
-                app.get("https://vidly.pro/api/subtitles?$query", referer = pageUrl).text
-            )
-        }.getOrNull()
-        subs?.subtitles.orEmpty().forEach { sub ->
-            val subUrl = sub.url ?: return@forEach
-            subtitleCallback(SubtitleFile(sub.label ?: sub.lang ?: "English", subUrl))
         }
     }
 
-    private fun qualityOf(quality: String?): Int {
-        val label = quality ?: ""
-        if (label.contains("4k", true) || label.contains("uhd", true)) return Qualities.P2160.value
-        val height = Regex("""(\d{3,4})""").find(label)
-            ?.groupValues?.get(1)?.toIntOrNull() ?: return Qualities.Unknown.value
-        return when {
-            height >= 2160 -> Qualities.P2160.value
-            height >= 1080 -> Qualities.P1080.value
-            height >= 720 -> Qualities.P720.value
-            height >= 480 -> Qualities.P480.value
-            height >= 360 -> Qualities.P360.value
-            else -> Qualities.Unknown.value
+    private fun extractVidlyToken(html: String): String? =
+        Regex("""\\?"token\\?"\s*:\s*\\?"([^"\\]+)""").find(html)?.groupValues?.get(1)
+
+    private fun qualityOf(quality: String?): Int = qualityForHeight(qualityHeight(quality).takeIf { it > 0 } ?: 0)
+
+    private fun qualityHeight(label: String?): Int {
+        val text = label?.trim()?.lowercase() ?: return 0
+        if (text.contains("4k") || text.contains("2160") || text.contains("uhd")) return 2160
+        val height = Regex("""(\d{3,4})""").find(text)
+            ?.groupValues?.get(1)?.toIntOrNull() ?: return 0
+        return if (height in 144..4320) height else 0
+    }
+
+    private fun qualityHeightFromUrl(url: String): Int {
+        val height = Regex("""/(\d{3,4})/""").find(url)
+            ?.groupValues?.get(1)?.toIntOrNull() ?: return 0
+        return if (height in 144..4320) height else 0
+    }
+
+    private fun qualityForHeight(height: Int): Int = when {
+        height >= 2160 -> Qualities.P2160.value
+        height >= 1080 -> Qualities.P1080.value
+        height >= 720 -> Qualities.P720.value
+        height >= 480 -> Qualities.P480.value
+        height >= 360 -> Qualities.P360.value
+        else -> Qualities.Unknown.value
+    }
+
+    private data class HlsProbe(val maxHeight: Int, val hasVariants: Boolean)
+
+    private suspend fun fetchHls(
+        url: String,
+        headers: Map<String, String>,
+        referer: String,
+        timeout: Long = 15
+    ): HlsProbe? {
+        val res = runCatching {
+            app.get(url, headers = headers, referer = referer, timeout = timeout)
+        }.getOrNull() ?: return null
+        if (res.okhttpResponse.code >= 400) return null
+        val text = runCatching { res.text }.getOrNull() ?: return null
+        if (!text.trimStart().startsWith("#EXTM3U")) return null
+        val hasVariants = text.contains("#EXT-X-STREAM-INF", true)
+        val heights = parseVariantHeights(text)
+        return HlsProbe(heights.maxOrNull() ?: 0, hasVariants)
+    }
+
+    private fun parseVariantHeights(text: String): List<Int> {
+        val heights = mutableListOf<Int>()
+        for (line in text.lineSequence()) {
+            if (!line.trimStart().startsWith("#EXT-X-STREAM-INF")) continue
+            val resolution = Regex("""RESOLUTION=(\d+)x(\d+)""").find(line)
+            if (resolution != null) {
+                resolution.groupValues[2].toIntOrNull()?.let { heights.add(it) }
+                continue
+            }
+            val name = Regex("""NAME=\x22([^\x22]+)\x22""").find(line)?.groupValues?.get(1)
+            val h = qualityHeight(name)
+            if (h > 0) heights.add(h)
+        }
+        return heights
+    }
+
+    private fun isHdHls(probe: HlsProbe, qualityHint: Int = 0): Boolean =
+        if (probe.hasVariants) probe.maxHeight >= 720 else qualityHint >= 720
+
+    /**
+     * Cineverse (rozgarlelo.modiplay.xyz) wraps a vsembed proxy page that
+     * exposes the real HLS master in `var src="..."`. The CDN requires the
+     * embed origin as Referer for both playlists and segments.
+     */
+    private suspend fun addCineverse(
+        embedUrl: String,
+        seen: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val embed = runCatching { app.get(embedUrl, referer = "$mainUrl/") }.getOrNull() ?: return
+        val embedBase = baseOf(embed.url).ifBlank { baseOf(embedUrl) }
+        val embedHeaders = mapOf(
+            "Referer" to "$embedBase/",
+            "Origin" to embedBase,
+        )
+        val frame = Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .findAll(embed.text)
+            .map { it.groupValues[1].replace("&amp;", "&") }
+            .firstOrNull { it.contains("proxy.php") || it.contains("vsembed") }
+            ?: Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(embed.text)?.groupValues?.get(1)?.replace("&amp;", "&")
+            ?: return
+        val proxyUrl = resolveUrl(embed.url, frame)
+        val proxy = runCatching { app.get(proxyUrl, referer = "$embedBase/") }.getOrNull() ?: return
+        val html = proxy.text.replace("\\/", "/")
+
+        val candidates = mutableListOf<String>()
+        Regex("""(?:var\s+)?(?:direct)?src\s*=\s*["']([^"']+)["']""")
+            .findAll(html)
+            .map { it.groupValues[1].replace("\\/", "/").replace("\\u0026", "&") }
+            .filter { it.startsWith("http") && (it.contains(".txt") || it.contains(".m3u8")) }
+            .forEach { candidates.add(it) }
+        Regex("""https?://[^"'\s\\]+?\.(?:txt|m3u8)[^"'\s\\]*""")
+            .findAll(html)
+            .map { it.value.replace("\\/", "/").replace("\\u0026", "&") }
+            .filter { !it.contains("cdnjs") && !it.contains("jsdelivr") }
+            .forEach { candidates.add(it) }
+
+        for (candidate in candidates.distinct()) {
+            if (!isPlayableUrl(candidate) || seen.contains(candidate)) continue
+            val probe = fetchHls(candidate, embedHeaders, "$embedBase/", 20) ?: continue
+            if (!isHdHls(probe, 0)) continue
+            if (!seen.add(candidate)) continue
+            callback(
+                newExtractorLink("FlixPlay", "Cineverse", candidate, ExtractorLinkType.M3U8) {
+                    this.referer = "$embedBase/"
+                    this.headers = embedHeaders
+                    this.quality = qualityForHeight(probe.maxHeight)
+                }
+            )
         }
     }
 
@@ -362,7 +603,7 @@ class FlixPlay : MainAPI() {
         val html = page.text
 
         fun config(name: String): String? =
-            Regex("""$name\s*=\s*"([^"]+)"""").find(html)?.groupValues?.get(1)
+            Regex("""$name\s*=\s*\x22([^\x22]+)\x22""").find(html)?.groupValues?.get(1)
 
         val id = config("FinalID") ?: return
         val idType = config("idType") ?: "tmdbid"
@@ -383,7 +624,7 @@ class FlixPlay : MainAPI() {
             val slug = file.fileslug ?: continue
             val release = releaseTag(file.filename)
             val evid = app.get("$playerBase/evid/$slug", referer = "$playerBase/")
-            val sid = Regex("""const sid\s*=\s*"([^"]+)"""")
+            val sid = Regex("""const sid\s*=\s*\x22([^\x22]+)\x22""")
                 .find(evid.text)?.groupValues?.get(1) ?: continue
             val helper = runCatching {
                 val form = "sid=" + URLEncoder.encode(sid, "UTF-8") +
@@ -477,7 +718,7 @@ class FlixPlay : MainAPI() {
         val embed = (siteUrl ?: "https://hanerix.com/e/").trimEnd('/') + "/" + code
         val html = app.get(embed, referer = "https://pro.theneozen.com/").text
         val unpacked = runCatching { unpackPacker(html) }.getOrNull() ?: html
-        val raw = Regex(""""hls\d*"\s*:\s*"([^"]+)"""")
+        val raw = Regex("""\x22hls\d*\x22\s*:\s*\x22([^\x22]+)\x22""")
             .findAll(unpacked)
             .map { it.groupValues[1].replace("\\/", "/") }
             .firstOrNull { it.isNotBlank() }
@@ -531,8 +772,12 @@ class FlixPlay : MainAPI() {
     }
 
     /**
-     * Falcon (vidout.pages.dev) publishes its resolvable HLS masters in a public
-     * GitHub repo instead of embedding them in the player page.
+     * Falcon (vidout.pages.dev) publishes its stream links in the public
+     * Watchout2025/api GitHub repo. The vidout player does not just play the
+     * first link: /hls3/ links have their dead CDN host swapped for the current
+     * EVDomain, non-playable placeholders are rejected, and missing/dead
+     * sources fall back to Orion, BigBang, KissKH and finally VidRift.
+     * Mirrors that chain so Falcon works for movies, series and anime.
      */
     private suspend fun addFalcon(
         mediaId: Int,
@@ -542,30 +787,233 @@ class FlixPlay : MainAPI() {
         seen: MutableSet<String>,
         callback: (ExtractorLink) -> Unit
     ) {
-        val url = if (isSeries) {
-            val text = app.get(
-                "https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main/hls/tv/$mediaId/S$season.json",
-                referer = "https://vidout.pages.dev/"
-            ).text
-            runCatching { parseJson<Map<String, String>>(text) }.getOrNull()
-                ?.get(episode.toString())
-                ?.trim()
+        val localSeen = mutableSetOf<String>()
+        val primaryPath = if (isSeries) {
+            "hls/tv/$mediaId/S$season.json"
         } else {
-            app.get(
-                "https://raw.githubusercontent.com/Watchout2025/api/refs/heads/main/hls/movie/$mediaId",
-                referer = "https://vidout.pages.dev/"
-            ).text.trim()
+            "hls/movie/$mediaId"
         }
-        if (url.isNullOrBlank() || !url.startsWith("http") || !isPlayableUrl(url)) return
-        if (!seen.add(url)) return
+        val primary = fetchWatchoutStream(primaryPath, isSeries, episode)
+        if (addFalconStream(primary, "Falcon", localSeen, seen, callback)) return
+
+        val extraSources = listOf(
+            "orion" to "Falcon · Orion",
+            "bigbang" to "Falcon · BigBang",
+            "kisskh" to "Falcon · KissKH",
+        )
+        for ((key, label) in extraSources) {
+            val path = if (isSeries) {
+                "$key/tv/$mediaId/S$season.json"
+            } else {
+                "$key/movie/$mediaId"
+            }
+            val candidate = fetchWatchoutStream(path, isSeries, episode)
+            if (addFalconStream(candidate, label, localSeen, seen, callback)) return
+        }
+
+        addVidriftFallback(mediaId, isSeries, season, episode, localSeen, seen, callback)
+    }
+
+    private suspend fun fetchWatchoutStream(
+        path: String,
+        isSeries: Boolean,
+        episode: Int
+    ): String? {
+        val text = runCatching {
+            app.get("$WATCHOUT_RAW/$path", referer = VIDOUT_REFERER).text.trim()
+        }.getOrNull() ?: return null
+        if (text.isBlank()) return null
+        if (!isSeries) return text.takeIf { it.startsWith("http") }
+        if (!text.startsWith("{")) return null
+        return runCatching {
+            parseJson<Map<String, String>>(text)[episode.toString()]?.trim()
+        }.getOrNull()?.takeIf { it.startsWith("http") }
+    }
+
+    private suspend fun addFalconStream(
+        rawUrl: String?,
+        label: String,
+        localSeen: MutableSet<String>,
+        seen: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        val cleaned = rawUrl.trim()
+        if (cleaned.contains("#")) {
+            val frame = cleaned.substringBefore("#").trim()
+            if (!frame.startsWith("http")) return false
+            val before = seen.size
+            runCatching { addGeneric(frame, label, seen, callback) }
+            return seen.size > before
+        }
+
+        val url = applyEvDomain(cleaned)
+        // The vidout player treats non-/hls3//play .txt URLs as dead pointers
+        // (for example old cf-master.txt hosts) and tries the fallback chain.
+        val lower = url.substringBefore('?').lowercase()
+        if (lower.endsWith(".txt") &&
+            !lower.contains("/hls3/") &&
+            !lower.contains("/hls/") &&
+            !lower.contains("/play/")
+        ) return false
+        if (!isPlayableUrl(url) || !localSeen.add(url) || seen.contains(url)) return false
+
+        // gzip.rousav.tech rejects the vidout referer on child playlists and
+        // only serves them with the VidRift embed origin.
+        val isGzip = runCatching { java.net.URI(url).host }.getOrNull() == "gzip.rousav.tech"
+        val linkReferer = if (isGzip) VIDRIFT_REFERER else VIDOUT_REFERER
+        val linkHeaders = if (isGzip) VIDRIFT_HEADERS else VIDOUT_HEADERS
+        val height = probeFalconStream(url, linkReferer, linkHeaders) ?: return false
+
+        val isDirect = DIRECT_VIDEO_REGEX.containsMatchIn(url)
+        val linkType = if (isDirect) ExtractorLinkType.VIDEO else ExtractorLinkType.M3U8
+        seen.add(url)
         callback(
-            newExtractorLink("FlixPlay", "Falcon", url, ExtractorLinkType.M3U8) {
-                this.referer = "https://vidout.pages.dev/"
-                this.headers = mapOf("Referer" to "https://vidout.pages.dev/")
-                this.quality = Qualities.Unknown.value
+            newExtractorLink("FlixPlay", label, url, linkType) {
+                this.referer = linkReferer
+                this.headers = linkHeaders
+                this.quality = if (height > 0) qualityForHeight(height) else Qualities.Unknown.value
             }
         )
+        return true
     }
+
+    private suspend fun probeFalconStream(
+        url: String,
+        referer: String,
+        linkHeaders: Map<String, String>
+    ): Int? {
+        val isDirect = DIRECT_VIDEO_REGEX.containsMatchIn(url)
+        if (isDirect) {
+            val headers = linkHeaders + mapOf("Range" to "bytes=0-1")
+            val res = runCatching {
+                app.get(url, headers = headers, referer = referer, timeout = 15)
+            }.getOrNull() ?: return null
+            val code = res.okhttpResponse.code
+            return if (code < 400 || code == 416) 0 else null
+        }
+        val probe = fetchHls(url, linkHeaders, referer, 15) ?: return null
+        if (!isHdHls(probe, qualityHeightFromUrl(url))) return null
+        return probe.maxHeight
+    }
+
+    private suspend fun applyEvDomain(url: String): String {
+        if (!url.contains("/hls3/")) return url
+        val domain = getEvDomain() ?: return url
+        val origin = Regex("""^https?://[^/]+""").find(url)?.value ?: return url
+        return domain.trimEnd('/') + url.removePrefix(origin)
+    }
+
+    private suspend fun getEvDomain(): String? {
+        val now = System.currentTimeMillis()
+        cachedEvDomain?.let { cached ->
+            if (now - cachedEvDomainAt < 5 * 60 * 1000L) return cached
+        }
+        val fresh = runCatching {
+            app.get("$WATCHOUT_RAW/evdomain.txt", referer = VIDOUT_REFERER).text.trim()
+        }.getOrNull()?.takeIf {
+            it.startsWith("https://") && !it.contains(" ") && it.length < 200
+        }
+        if (fresh != null) {
+            cachedEvDomain = fresh
+            cachedEvDomainAt = now
+            return fresh
+        }
+        return cachedEvDomain ?: EV_DOMAIN_FALLBACK
+    }
+
+    private suspend fun addVidriftFallback(
+        mediaId: Int,
+        isSeries: Boolean,
+        season: Int,
+        episode: Int,
+        localSeen: MutableSet<String>,
+        seen: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean = addVidrift(
+        mediaId,
+        isSeries,
+        season,
+        episode,
+        "Falcon · VidRift",
+        localSeen,
+        seen,
+        callback,
+        stopAfterFirst = true
+    )
+
+    private suspend fun addVidrift(
+        mediaId: Int,
+        isSeries: Boolean,
+        season: Int,
+        episode: Int,
+        label: String,
+        localSeen: MutableSet<String>,
+        seen: MutableSet<String>,
+        callback: (ExtractorLink) -> Unit,
+        stopAfterFirst: Boolean
+    ): Boolean {
+        val embedUrl = if (isSeries) {
+            "https://embed.vidrift.net/embed/tv/$mediaId/$season/$episode?autoplay=true&exit=1"
+        } else {
+            "https://embed.vidrift.net/embed/movie/$mediaId?autoplay=true&exit=1"
+        }
+        val html = runCatching {
+            app.get(
+                embedUrl,
+                headers = VIDOUT_HEADERS + mapOf("User-Agent" to ANDROID_UA),
+                referer = VIDOUT_REFERER
+            ).text
+        }.getOrNull() ?: return false
+
+        val meta = Regex("""var\s+embedMeta\s*=\s*(\{.*?\});""", RegexOption.DOT_MATCHES_ALL)
+            .find(html)?.groupValues?.get(1) ?: html
+        val candidates = mutableListOf<String>()
+        Regex("""\x22(?:bigbangUrl|bigbangFallback|bigbangLast)\x22\s*:\s*\x22([^\x22]+)\x22""")
+            .findAll(meta)
+            .forEach { match -> candidates.add(unescapeJsonUrl(match.groupValues[1])) }
+        Regex("""\x22(?:url|proxyUrl)\x22\s*:\s*\x22(/api/[^\x22]+\.m3u8[^\x22]*)\x22""")
+            .findAll(meta)
+            .forEach { match ->
+                candidates.add("https://embed.vidrift.net" + unescapeJsonUrl(match.groupValues[1]))
+            }
+        Regex("""https?://[^"\\\s]+?\.m3u8[^"\\\s]*""")
+            .findAll(meta)
+            .forEach { match -> candidates.add(match.value) }
+
+        var addedAny = false
+        val addedBases = mutableSetOf<String>()
+        for (candidate in candidates.distinct()) {
+            val url = unescapeJsonUrl(candidate.trim())
+            if (!isPlayableUrl(url) || !localSeen.add(url)) continue
+            val base = url.substringBefore('?')
+            if (addedBases.contains(base)) continue
+            val probe = fetchHls(url, VIDRIFT_HEADERS, VIDRIFT_REFERER, 15) ?: continue
+            if (!isHdHls(probe, qualityHeightFromUrl(url))) continue
+            if (seen.contains(url)) {
+                addedBases.add(base)
+                if (stopAfterFirst) return true
+                continue
+            }
+            seen.add(url)
+            addedBases.add(base)
+            callback(
+                newExtractorLink("FlixPlay", label, url, ExtractorLinkType.M3U8) {
+                    this.referer = VIDRIFT_REFERER
+                    this.headers = VIDRIFT_HEADERS
+                    this.quality = qualityForHeight(probe.maxHeight)
+                }
+            )
+            addedAny = true
+            if (stopAfterFirst) return true
+        }
+        return addedAny
+    }
+
+    private fun unescapeJsonUrl(value: String): String =
+        value.replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .replace("\\u003d", "=")
 
     /**
      * Vidbolt exposes its stream list via /api/resolve, guarded by a per-page
@@ -585,7 +1033,7 @@ class FlixPlay : MainAPI() {
             "https://vidbolt.xyz/embed/movie/$mediaId"
         }
         val page = app.get(embedUrl, referer = "$mainUrl/")
-        val token = Regex("""window\.__vbTok="([^"]+)"""")
+        val token = Regex("""window\.__vbTok=\x22([^\x22]+)\x22""")
             .find(page.text)?.groupValues?.get(1) ?: return
         val query = if (isSeries) {
             "type=tv&id=$mediaId&season=$season&episode=$episode&hevc=0"
@@ -608,18 +1056,32 @@ class FlixPlay : MainAPI() {
         val data = runCatching { parseJson<VidboltResponse>(text) }.getOrNull() ?: return
         for (source in data.stream?.sources.orEmpty()) {
             val url = source.url ?: continue
-            if (!seen.add(url)) continue
+            if (!isPlayableUrl(url)) continue
             val language = source.language?.takeIf { it.isNotBlank() }
             val quality = source.quality?.takeIf { it.isNotBlank() }
             val label = listOfNotNull("Vidbolt", language, quality).joinToString(" · ")
-            val type = if (
-                source.kind.equals("hls", true) || url.contains(".m3u8", true)
-            ) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            val isHls = source.kind.equals("hls", true) || url.contains(".m3u8", true)
+            val hint = qualityHeight(quality)
+            val height = if (isHls) {
+                val probe = fetchHls(url, mapOf("Referer" to "https://vidbolt.xyz/"), "https://vidbolt.xyz/", 15)
+                    ?: continue
+                if (!isHdHls(probe, hint)) continue
+                if (probe.maxHeight > 0) probe.maxHeight else hint
+            } else {
+                if (hint in 1..719) continue
+                hint
+            }
+            if (!seen.add(url)) continue
             callback(
-                newExtractorLink("FlixPlay", label, url, type) {
+                newExtractorLink(
+                    "FlixPlay",
+                    label,
+                    url,
+                    if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+                ) {
                     this.referer = "https://vidbolt.xyz/"
                     this.headers = mapOf("Referer" to "https://vidbolt.xyz/")
-                    this.quality = qualityOf(quality)
+                    this.quality = qualityForHeight(height)
                 }
             )
         }
@@ -648,34 +1110,23 @@ class FlixPlay : MainAPI() {
             val encrypted = source.url?.takeIf { it.isNotBlank() } ?: continue
             val url = runCatching { decodeVidrockUrl(encrypted) }.getOrNull() ?: continue
             // Several Vidrock mirrors are frequently dead (Atlas' cdn2.ngcloud.app
-            // currently answers 502). Probe before handing a broken link to the
-            // player, otherwise it shows a network error instead of the next source.
-            val code = runCatching {
-                app.get(
-                    url,
-                    referer = "https://vidrock.to/",
-                    headers = mapOf(
-                        "Range" to "bytes=0-1",
-                        "Referer" to "https://vidrock.to/",
-                        "Origin" to "https://vidrock.to",
-                    ),
-                    timeout = 15
-                ).okhttpResponse.code
-            }.getOrNull()
-            if (code != null && code >= 400) continue
+            // currently answers 502) and some only serve sub-720p variants.
+            val headers = mapOf(
+                "Referer" to "https://vidrock.to/",
+                "Origin" to "https://vidrock.to",
+            )
+            val probe = fetchHls(url, headers, "https://vidrock.to/", 15) ?: continue
+            val hint = qualityHeightFromUrl(url)
+            if (!isHdHls(probe, hint)) continue
             if (!seen.add(url)) continue
             val language = source.language?.takeIf { it.isNotBlank() }
             val label = listOfNotNull("Vidrock $name", language).joinToString(" · ")
+            val height = if (probe.maxHeight > 0) probe.maxHeight else hint
             callback(
                 newExtractorLink("FlixPlay", label, url, ExtractorLinkType.M3U8) {
                     this.referer = "https://vidrock.to/"
-                    this.headers = mapOf(
-                        "Referer" to "https://vidrock.to/",
-                        "Origin" to "https://vidrock.to",
-                    )
-                    this.quality = qualityOf(
-                        Regex("""/(\d{3,4})/""").find(url)?.groupValues?.get(1)
-                    )
+                    this.headers = headers
+                    this.quality = qualityForHeight(height)
                 }
             )
         }
@@ -767,46 +1218,316 @@ class FlixPlay : MainAPI() {
         // vidsrc.to wraps the actual player in an iframe (vidsrc.sh).
         if (!html.contains("data-api")) {
             val frame = Regex("""<iframe[^>]+src=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .find(html)?.groupValues?.get(1)?.replace("&amp;", "&")
+                .find(html)?.groupValues?.get(1)
             if (frame != null) {
-                val frameUrl = if (frame.startsWith("http")) frame else baseOf(page.url) + frame
+                val frameUrl = resolveUrl(page.url, unescapeJsonUrl(frame).replace("&amp;", "&"))
                 page = app.get(frameUrl, referer = embedUrl)
                 html = page.text
             }
         }
 
         val dataApi = Regex("""data-api=["']([^"']+)["']""")
-            .find(html)?.groupValues?.get(1)?.replace("&amp;", "&") ?: return
-        val gateUrl = if (dataApi.startsWith("http")) dataApi else baseOf(page.url) + dataApi
+            .find(html)?.groupValues?.get(1) ?: return
+        val gateUrl = resolveUrl(page.url, unescapeJsonUrl(dataApi).replace("&amp;", "&"))
 
         val gateHtml = app.get(gateUrl, referer = page.url).text
-        val innerRaw = Regex(""""src"\s*:\s*"([^"]+)"""")
-            .find(gateHtml)?.groupValues?.get(1)
-            ?.replace("\\u0026", "&")?.replace("&amp;", "&") ?: return
-        val innerUrl = if (innerRaw.startsWith("http")) innerRaw else baseOf(page.url) + innerRaw
+        val innerRaw = Regex("""\x22src\x22\s*:\s*\x22([^\x22]+)\x22""")
+            .find(gateHtml)?.groupValues?.get(1) ?: return
+        val innerUrl = resolveUrl(
+            page.url,
+            unescapeJsonUrl(innerRaw).replace("&amp;", "&")
+        )
         val inner = app.get(innerUrl, referer = page.url)
         val innerHtml = inner.text
 
-        val playerPath = Regex(""""playerUrl"\s*:\s*"([^"]+)"""")
-            .find(innerHtml)?.groupValues?.get(1)
-            ?.replace("\\u0026", "&")?.replace("&amp;", "&") ?: return
-        val playerUrl = if (playerPath.startsWith("http")) playerPath else baseOf(inner.url) + playerPath
+        val playerPath = Regex("""\x22playerUrl\x22\s*:\s*\x22([^\x22]+)\x22""")
+            .find(innerHtml)?.groupValues?.get(1) ?: return
+        val playerUrl = resolveUrl(
+            inner.url,
+            unescapeJsonUrl(playerPath).replace("&amp;", "&")
+        )
 
         val playerHtml = app.get(playerUrl, referer = inner.url).text
-        val streamApi = Regex(""""api"\s*:\s*"([^"]+)"""")
-            .find(playerHtml)?.groupValues?.get(1)
-            ?.replace("\\u0026", "&")?.replace("&amp;", "&") ?: return
-        val token = Regex(""""apiToken"\s*:\s*"([^"]+)"""")
-            .find(playerHtml)?.groupValues?.get(1) ?: return
+        val configText = Regex("""window\.CONFIG\s*=\s*(\{.*?\});\s*</script>""", RegexOption.DOT_MATCHES_ALL)
+            .find(playerHtml)?.groupValues?.get(1) ?: playerHtml
+        val streamApi = Regex("""\x22api\x22\s*:\s*\x22([^\x22]+)\x22""")
+            .find(configText)?.groupValues?.get(1)
+            ?.replace("\\/", "/")?.replace("\\u0026", "&")?.replace("&amp;", "&") ?: return
+        val token = Regex("""\x22apiToken\x22\s*:\s*\x22([^\x22]+)\x22""")
+            .find(configText)?.groupValues?.get(1) ?: return
 
         val apiUrl = streamApi + (if (streamApi.contains("?")) "&" else "?") +
                 "api_token=" + URLEncoder.encode(token, "UTF-8")
-        val json = app.get(apiUrl, referer = playerUrl).text.replace("\\/", "/")
+        val playerReferer = baseOf(playerUrl).ifBlank { "https://stellarconductornexus.com" } + "/"
+        val apiText = app.get(apiUrl, referer = playerUrl).text
+        val genToken = Regex("""\x22gen_token\x22\s*:\s*\x22([^\x22]+)\x22""")
+            .find(apiText)?.groupValues?.get(1)?.replace("\\/", "/").orEmpty()
+        val streamB64 = Regex("""\x22stream_urls\x22\s*:\s*\x22([^\x22]+)\x22""")
+            .find(apiText)?.groupValues?.get(1)?.replace("\\/", "/")
 
-        Regex("""https?://[^"\s]+?\.m3u8[^"\s]*""")
-            .findAll(json)
-            .map { it.value }
-            .forEach { link -> addLink(link, "Vidsrc", playerUrl, seen, callback) }
+        val streamUrls = mutableListOf<String>()
+        val encodedStreams = streamB64?.takeIf { it.isNotBlank() }
+        if (encodedStreams != null) {
+            val raw = decodeBase64Flexible(encodedStreams)
+            if (raw != null && raw.size > 12) {
+                val key = detectVidsrcKey(apiText, raw, playerReferer)
+                if (key != null) {
+                    String(chacha20Decrypt(key, raw), Charsets.UTF_8)
+                        .split('\n')
+                        .map { it.trim() }
+                        .filter { it.startsWith("http") }
+                        .forEach { streamUrls.add(it) }
+                }
+            }
+        }
+        if (streamUrls.isEmpty()) {
+            Regex("""https?://[^"\s]+?\.m3u8[^"\s]*""")
+                .findAll(apiText)
+                .map { it.value.replace("\\/", "/") }
+                .forEach { streamUrls.add(it) }
+        }
+
+        val linkHeaders = mapOf(
+            "Referer" to playerReferer,
+            "Origin" to baseOf(playerReferer),
+        )
+        val tokens = mutableMapOf<String, String>()
+        for (rawUrl in streamUrls.distinct()) {
+            val origin = baseOf(rawUrl)
+            if (origin.isBlank() || !rawUrl.contains("/plp/")) continue
+            if (genToken.isBlank()) continue
+            var generated = tokens[origin]
+            if (generated == null) {
+                val genRes = runCatching {
+                    app.get(
+                        "$origin/generate.php?api_token=" + URLEncoder.encode(genToken, "UTF-8"),
+                        referer = playerReferer,
+                        timeout = 20
+                    )
+                }.getOrNull()
+                if (genRes != null && genRes.okhttpResponse.code < 400) {
+                    val tokenValue = parseGeneratedToken(genRes.text) ?: ""
+                    if (tokenValue.isNotBlank()) {
+                        tokens[origin] = tokenValue
+                        generated = tokenValue
+                    }
+                }
+            }
+            val accessToken = generated ?: continue
+            if (accessToken.isBlank()) continue
+            if (seen.contains(rawUrl)) continue
+            val linkUrl = setQueryParam(rawUrl, "token", accessToken)
+            val probe = fetchHls(linkUrl, linkHeaders, playerReferer, 20) ?: continue
+            if (!probe.hasVariants || probe.maxHeight < 720) continue
+            if (!seen.add(rawUrl)) continue
+            callback(
+                newExtractorLink("FlixPlay", "Vidsrc", linkUrl, ExtractorLinkType.M3U8) {
+                    this.referer = playerReferer
+                    this.headers = linkHeaders
+                    this.quality = qualityForHeight(probe.maxHeight)
+                }
+            )
+        }
+    }
+
+    private fun parseGeneratedToken(text: String): String? {
+        val trimmed = text.trim()
+        if (trimmed.isBlank() || trimmed.startsWith("<")) return null
+        if (trimmed.startsWith("{")) {
+            return Regex("""\x22(?:token|data|string|result)\x22\s*:\s*\x22([^\x22]+)\x22""")
+                .find(trimmed)?.groupValues?.get(1)
+        }
+        if (trimmed.startsWith("\"") && trimmed.endsWith("\"")) {
+            return runCatching { parseJson<String>(trimmed) }.getOrNull()?.takeIf { it.isNotBlank() }
+                ?: trimmed.trim('"').takeIf { it.isNotBlank() }
+        }
+        return trimmed
+    }
+
+    private suspend fun detectVidsrcKey(
+        apiText: String,
+        encrypted: ByteArray,
+        playerReferer: String
+    ): ByteArray? {
+        val wasmBytes = runCatching {
+            val wasmUrl = Regex("""\x22wasm_url\x22\s*:\s*\x22([^\x22]+)\x22""")
+                .find(apiText)?.groupValues?.get(1)?.replace("\\/", "/")
+                ?.takeIf { it.isNotBlank() }
+            if (wasmUrl != null) {
+                val url = resolveUrl(playerReferer, wasmUrl)
+                app.get(url, referer = playerReferer, timeout = 20).okhttpResponse.body?.bytes()
+            } else {
+                val wasmB64 = Regex("""\x22wasm\x22\s*:\s*\x22([^\x22]+)\x22""")
+                    .find(apiText)?.groupValues?.get(1)?.replace("\\/", "/")
+                wasmB64?.let { decodeBase64Flexible(it) }
+            }
+        }.getOrNull() ?: return null
+
+        val segments = parseWasmDataSegments(wasmBytes)
+        val seed = segments.firstOrNull { it.first == 0 && it.second.size >= 32 }?.second ?: return null
+        val candidates = segments.filter { it.second.size == 32 && it.first != 0 }
+        for (candidate in candidates) {
+            val key = ByteArray(32) { i ->
+                ((seed[i].toInt() and 0xFF) xor (candidate.second[i].toInt() and 0xFF)).toByte()
+            }
+            val plain = String(chacha20Decrypt(key, encrypted), Charsets.UTF_8)
+            if (plain.trimStart().startsWith("http")) return key
+        }
+        return null
+    }
+
+    private fun parseWasmDataSegments(bytes: ByteArray): List<Pair<Int, ByteArray>> {
+        val segments = mutableListOf<Pair<Int, ByteArray>>()
+        val pos = intArrayOf(8)
+        while (pos[0] < bytes.size) {
+            val id = bytes[pos[0]++].toInt() and 0xFF
+            val size = readUleb(bytes, pos)
+            val end = pos[0] + size
+            if (id == 11) {
+                val p = intArrayOf(pos[0])
+                val count = readUleb(bytes, p)
+                repeat(count) {
+                    val flags = readUleb(bytes, p)
+                    var offset = 0
+                    if (flags == 0 || flags == 2) {
+                        if (flags == 2) readUleb(bytes, p)
+                        if (p[0] < end && (bytes[p[0]].toInt() and 0xFF) == 0x41) {
+                            p[0]++
+                            offset = readSleb(bytes, p)
+                            if (p[0] < end && (bytes[p[0]].toInt() and 0xFF) == 0x0B) p[0]++
+                        } else {
+                            while (p[0] < end && (bytes[p[0]].toInt() and 0xFF) != 0x0B) p[0]++
+                            if (p[0] < end) p[0]++
+                        }
+                    }
+                    val len = readUleb(bytes, p)
+                    if (p[0] + len <= bytes.size) {
+                        val data = bytes.copyOfRange(p[0], p[0] + len)
+                        if (flags == 0) segments.add(offset to data)
+                    }
+                    p[0] += len
+                }
+            }
+            pos[0] = if (end in 0..bytes.size) end else bytes.size
+        }
+        return segments
+    }
+
+    private fun readUleb(bytes: ByteArray, pos: IntArray): Int {
+        var result = 0
+        var shift = 0
+        while (true) {
+            if (pos[0] >= bytes.size) return result
+            val b = bytes[pos[0]++].toInt() and 0xFF
+            result = result or ((b and 0x7F) shl shift)
+            if ((b and 0x80) == 0) return result
+            shift += 7
+            if (shift > 35) return result
+        }
+    }
+
+    private fun readSleb(bytes: ByteArray, pos: IntArray): Int {
+        var result = 0
+        var shift = 0
+        var b = 0
+        do {
+            if (pos[0] >= bytes.size) return result
+            b = bytes[pos[0]++].toInt() and 0xFF
+            result = result or ((b and 0x7F) shl shift)
+            shift += 7
+        } while ((b and 0x80) != 0)
+        if (shift < 32 && (b and 0x40) != 0) result = result or (-1 shl shift)
+        return result
+    }
+
+    private fun decodeBase64Flexible(value: String): ByteArray? {
+        val clean = value.trim()
+        if (clean.isEmpty()) return null
+        return runCatching {
+            android.util.Base64.decode(clean, android.util.Base64.DEFAULT)
+        }.getOrNull() ?: runCatching {
+            android.util.Base64.decode(
+                clean.replace('-', '+').replace('_', '/'),
+                android.util.Base64.DEFAULT
+            )
+        }.getOrNull()
+    }
+
+    private fun rotl(x: Int, n: Int): Int = (x shl n) or (x ushr (32 - n))
+
+    private fun quarterRound(s: IntArray, a: Int, b: Int, c: Int, d: Int) {
+        s[a] += s[b]; s[d] = rotl(s[d] xor s[a], 16)
+        s[c] += s[d]; s[b] = rotl(s[b] xor s[c], 12)
+        s[a] += s[b]; s[d] = rotl(s[d] xor s[a], 8)
+        s[c] += s[d]; s[b] = rotl(s[b] xor s[c], 7)
+    }
+
+    private fun readLe32(bytes: ByteArray, offset: Int): Int =
+        (bytes[offset].toInt() and 0xFF) or
+                ((bytes[offset + 1].toInt() and 0xFF) shl 8) or
+                ((bytes[offset + 2].toInt() and 0xFF) shl 16) or
+                ((bytes[offset + 3].toInt() and 0xFF) shl 24)
+
+    private fun chacha20Block(key: ByteArray, nonce: ByteArray, counter: Int): ByteArray {
+        val st = IntArray(16)
+        st[0] = 0x61707865
+        st[1] = 0x3320646e
+        st[2] = 0x79622d32
+        st[3] = 0x6b206574
+        for (i in 0 until 8) st[4 + i] = readLe32(key, i * 4)
+        st[12] = counter
+        for (i in 0 until 3) st[13 + i] = readLe32(nonce, i * 4)
+        val w = st.copyOf()
+        repeat(10) {
+            quarterRound(w, 0, 4, 8, 12)
+            quarterRound(w, 1, 5, 9, 13)
+            quarterRound(w, 2, 6, 10, 14)
+            quarterRound(w, 3, 7, 11, 15)
+            quarterRound(w, 0, 5, 10, 15)
+            quarterRound(w, 1, 6, 11, 12)
+            quarterRound(w, 2, 7, 8, 13)
+            quarterRound(w, 3, 4, 9, 14)
+        }
+        val out = ByteArray(64)
+        for (i in 0 until 16) {
+            val v = w[i] + st[i]
+            out[i * 4] = (v and 0xFF).toByte()
+            out[i * 4 + 1] = ((v ushr 8) and 0xFF).toByte()
+            out[i * 4 + 2] = ((v ushr 16) and 0xFF).toByte()
+            out[i * 4 + 3] = ((v ushr 24) and 0xFF).toByte()
+        }
+        return out
+    }
+
+    private fun chacha20Decrypt(key: ByteArray, raw: ByteArray): ByteArray {
+        if (raw.size <= 12) return ByteArray(0)
+        val nonce = raw.copyOfRange(0, 12)
+        val out = ByteArray(raw.size - 12)
+        var offset = 0
+        var counter = 0
+        while (offset < out.size) {
+            val block = chacha20Block(key, nonce, counter++)
+            val count = minOf(64, out.size - offset)
+            for (i in 0 until count) {
+                out[offset + i] = (raw[12 + offset + i].toInt() xor block[i].toInt()).toByte()
+            }
+            offset += count
+        }
+        return out
+    }
+
+    private fun setQueryParam(url: String, key: String, value: String): String {
+        val hashIndex = url.indexOf('#')
+        val base = if (hashIndex >= 0) url.substring(0, hashIndex) else url
+        val suffix = if (hashIndex >= 0) url.substring(hashIndex) else ""
+        val queryIndex = base.indexOf('?')
+        val path = if (queryIndex >= 0) base.substring(0, queryIndex) else base
+        val query = if (queryIndex >= 0) base.substring(queryIndex + 1) else ""
+        val params = query.split('&')
+            .filter { it.isNotEmpty() && it.substringBefore('=') != key }
+            .toMutableList()
+        params.add(key + "=" + URLEncoder.encode(value, "UTF-8"))
+        return path + "?" + params.joinToString("&") + suffix
     }
 
     private suspend fun addGeneric(
@@ -830,7 +1551,7 @@ class FlixPlay : MainAPI() {
 
         if (depth >= 1) return
         val frame = Regex("""<iframe[^>]+src=["']([^"']+)["']""").find(html)?.groupValues?.get(1) ?: return
-        val frameUrl = if (frame.startsWith("http")) frame else baseOf(res.url) + frame
+        val frameUrl = resolveUrl(res.url, frame.replace("&amp;", "&"))
         addGeneric(frameUrl, label, seen, callback, depth + 1)
     }
 
@@ -842,19 +1563,28 @@ class FlixPlay : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ) {
         if (!isPlayableUrl(url)) return
-        if (!seen.add(url)) return
         // Some CDNs hide the HLS marker in the query (".../token?f=.m3u8");
         // relying on CloudStream's path-based inference would send it to the
         // MP4 extractor and produce a 3003 container error.
-        val type = if (url.contains(".m3u8", true) || url.contains("format=m3u8", true)) {
-            ExtractorLinkType.M3U8
+        val isHls = url.contains(".m3u8", true) || url.contains("format=m3u8", true)
+        var height = qualityHeightFromUrl(url)
+        if (isHls) {
+            val probe = fetchHls(url, emptyMap(), referer, 15) ?: return
+            if (!isHdHls(probe, height)) return
+            if (probe.maxHeight > 0) height = probe.maxHeight
         } else {
-            ExtractorLinkType.VIDEO
+            if (height in 1..719) return
         }
+        if (!seen.add(url)) return
         callback(
-            newExtractorLink("FlixPlay", label, url, type) {
+            newExtractorLink(
+                "FlixPlay",
+                label,
+                url,
+                if (isHls) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+            ) {
                 this.referer = referer
-                this.quality = Qualities.Unknown.value
+                this.quality = qualityForHeight(height)
             }
         )
     }
@@ -875,28 +1605,128 @@ class FlixPlay : MainAPI() {
      */
     override fun getVideoInterceptor(extractorLink: ExtractorLink): Interceptor {
         val referer = extractorLink.referer
-        val origin = runCatching {
-            val uri = java.net.URI(referer)
-            "${uri.scheme}://${uri.host}"
-        }.getOrNull()
+        val origin = if (referer.isNotBlank()) {
+            runCatching {
+                val uri = java.net.URI(referer)
+                val scheme = uri.scheme ?: return@runCatching null
+                val host = uri.host ?: return@runCatching null
+                "$scheme://$host"
+            }.getOrNull()
+        } else {
+            null
+        }
+        val apiKeyParam = Regex("""[?&](api_key=[^&#]+)""")
+            .find(extractorLink.url)?.groupValues?.get(1)
+        val evOrigin = if (extractorLink.url.contains("/hls3/")) {
+            runCatching {
+                val uri = java.net.URI(extractorLink.url)
+                "${uri.scheme}://${uri.host}"
+            }.getOrNull()
+        } else {
+            null
+        }
+        val vidsrcOrigin = if (extractorLink.url.contains("/plp/")) {
+            runCatching {
+                val uri = java.net.URI(extractorLink.url)
+                "${uri.scheme}://${uri.authority}"
+            }.getOrNull()
+        } else {
+            null
+        }
+        val vidsrcToken = if (vidsrcOrigin != null) {
+            Regex("""[?&]token=([^&#]+)""").find(extractorLink.url)
+                ?.groupValues?.get(1)
+                ?.let {
+                    runCatching { java.net.URLDecoder.decode(it, "UTF-8") }
+                        .getOrDefault(it)
+                }
+        } else {
+            null
+        }
+        val staticpRegex = Regex(
+            """/staticp/([0-9a-f]{32})/(?:[0-9a-f]{32})/[A-Za-z0-9_-]{22}-([0-9a-f]{1,10})\.jpg"""
+        )
 
         return Interceptor { chain ->
-            val request = chain.request().newBuilder().apply {
+            val original = chain.request()
+            val originalUrl = original.url.toString()
+            var targetUrl = appendApiKey(originalUrl, apiKeyParam)
+            if (evOrigin != null) targetUrl = swapHls3Host(targetUrl, evOrigin)
+            if (vidsrcToken != null && vidsrcOrigin != null &&
+                targetUrl.startsWith(vidsrcOrigin)
+            ) {
+                targetUrl = setQueryParam(targetUrl, "token", vidsrcToken)
+            }
+            val isPhotoSegment = staticpRegex.containsMatchIn(targetUrl)
+            val request = original.newBuilder().apply {
+                if (targetUrl != originalUrl) url(targetUrl)
                 if (referer.isNotBlank()) header("Referer", referer)
                 if (!origin.isNullOrBlank()) header("Origin", origin)
+                if (isPhotoSegment) removeHeader("Range")
             }.build()
 
             val response = chain.proceed(request)
             val body = response.body
-            val isPlaylist = request.method == "GET" &&
-                    request.url.toString().contains(".m3u8", ignoreCase = true)
+            val requestUrl = request.url.toString()
+
+            // Vidsrc /plp/ segments are JPEG photos with MPEG-TS appended.
+            // Drop the photo bytes decoded from the URL before handing the
+            // segment to the HLS player.
+            if (isPhotoSegment && body != null) {
+                val match = staticpRegex.find(requestUrl)
+                if (match != null) {
+                    val ck = match.groupValues[1]
+                    val hex = match.groupValues[2]
+                    val cut = runCatching {
+                        hex.toLong(16) - ck.take(7).toLong(16)
+                    }.getOrDefault(0L)
+                    if (cut in 1L until 50_000_000L) {
+                        val raw = runCatching { body.bytes() }.getOrNull()
+                        if (raw != null) {
+                            if (raw.size > cut) {
+                                val stripped = raw.copyOfRange(cut.toInt(), raw.size)
+                                return@Interceptor response.newBuilder()
+                                    .body(stripped.toResponseBody("video/mp2t".toMediaTypeOrNull()))
+                                    .header("Content-Length", stripped.size.toString())
+                                    .removeHeader("Content-Encoding")
+                                    .build()
+                            }
+                            return@Interceptor response.newBuilder()
+                                .body(raw.toResponseBody(body.contentType()))
+                                .header("Content-Length", raw.size.toString())
+                                .build()
+                        }
+                        return@Interceptor response
+                    }
+                }
+            }
+
+            val path = requestUrl.substringBefore('?', requestUrl).lowercase()
+            val contentType = response.header("Content-Type").orEmpty()
+            val looksLikeSegment = listOf(
+                ".ts", ".m4s", ".mp4", ".jpg", ".jpeg", ".png", ".webp",
+                ".aac", ".mp3", ".key", ".woff2", ".vtt"
+            ).any { path.endsWith(it) }
+            // .txt is used for Falcon/Vidout playlists; only read bodies that
+            // are playlists, never segment files such as .woff2/.ts/.png.
+            val isPlaylist = request.method == "GET" && !looksLikeSegment && (
+                requestUrl.contains(".m3u8", ignoreCase = true) ||
+                path.endsWith(".txt") ||
+                path.contains("/plp/") ||
+                path.contains("/plac/") ||
+                path.contains("/pl/") ||
+                path.contains("/pla/") ||
+                contentType.contains("mpegurl", ignoreCase = true)
+            )
             if (!isPlaylist || body == null) return@Interceptor response
 
             // The body is single-shot: once read it cannot be handed back to the
             // player, so always rebuild the response even when nothing was edited.
             val text = runCatching { body.string() }.getOrNull()
                 ?: return@Interceptor response
-            val fixed = nameAudioLanguages(text)
+            var fixed = nameAudioLanguages(text)
+            if (evOrigin != null) fixed = swapPlaylistHls3Hosts(fixed, evOrigin)
+            fixed = filterHlsVariants(fixed)
             val bytes = fixed.toByteArray(Charsets.UTF_8)
 
             response.newBuilder()
@@ -906,6 +1736,74 @@ class FlixPlay : MainAPI() {
         }
     }
 
+    /** Drop HLS variants below 720p so the player can only select HD renditions. */
+    private fun filterHlsVariants(playlist: String): String {
+        if (!playlist.contains("#EXT-X-STREAM-INF")) return playlist
+        val lines = playlist.lines()
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < lines.size) {
+            val line = lines[i]
+            if (line.trimStart().startsWith("#EXT-X-STREAM-INF")) {
+                var j = i + 1
+                while (j < lines.size && lines[j].isBlank()) j++
+                val height = lineVariantHeight(line)
+                if (height in 1..719) {
+                    i = if (j < lines.size) j + 1 else j
+                    continue
+                }
+                out.add(line)
+                while (i + 1 <= j && i + 1 < lines.size) {
+                    i++
+                    out.add(lines[i])
+                }
+                i++
+            } else {
+                out.add(line)
+                i++
+            }
+        }
+        return out.joinToString("\n")
+    }
+
+    private fun lineVariantHeight(line: String): Int {
+        val resolution = Regex("""RESOLUTION=(\d+)x(\d+)""").find(line)
+        if (resolution != null) {
+            return resolution.groupValues[2].toIntOrNull() ?: 0
+        }
+        val name = Regex("""NAME=\x22([^\x22]+)\x22""").find(line)?.groupValues?.get(1)
+        return qualityHeight(name)
+    }
+
+    /**
+     * Relative child playlists/segments do not inherit the master URL's query.
+     * Orion links carry an api_key that must be forwarded to every request.
+     */
+    private fun appendApiKey(url: String, apiKeyParam: String?): String {
+        if (apiKeyParam.isNullOrBlank() || !url.startsWith("http")) return url
+        if (Regex("""[?&]api_key=""").containsMatchIn(url)) return url
+        val hashAt = url.indexOf('#')
+        val base = if (hashAt == -1) url else url.substring(0, hashAt)
+        val hash = if (hashAt == -1) "" else url.substring(hashAt)
+        val separator = if (base.contains('?')) "&" else "?"
+        return base + separator + apiKeyParam + hash
+    }
+
+    private fun swapHls3Host(url: String, evOrigin: String): String {
+        if (!url.contains("/hls3/")) return url
+        val origin = Regex("""^https?://[^/]+""").find(url)?.value ?: return url
+        if (origin.equals(evOrigin, ignoreCase = true)) return url
+        return evOrigin.trimEnd('/') + url.removePrefix(origin)
+    }
+
+    private fun swapPlaylistHls3Hosts(playlist: String, evOrigin: String): String {
+        if (!playlist.contains("/hls3/")) return playlist
+        return Regex("""https?://[^/\s"']+(?:/[^\s"']*)?/hls3/[^\s"']*""")
+            .replace(playlist) { match ->
+                swapHls3Host(match.value, evOrigin)
+            }
+    }
+
     private fun nameAudioLanguages(playlist: String): String {
         if (!playlist.contains("#EXT-X-MEDIA") || !playlist.contains("TYPE=AUDIO")) return playlist
         return playlist.lineSequence().joinToString("\n") { line ->
@@ -913,7 +1811,7 @@ class FlixPlay : MainAPI() {
                 return@joinToString line
             }
             if (line.contains("LANGUAGE=")) return@joinToString line
-            val name = Regex("""NAME="([^"]+)"""").find(line)?.groupValues?.get(1)
+            val name = Regex("""NAME=\x22([^\x22]+)\x22""").find(line)?.groupValues?.get(1)
                 ?: return@joinToString line
             val code = languageCode(name) ?: return@joinToString line
             "$line,LANGUAGE=\"$code\""
@@ -978,8 +1876,18 @@ class FlixPlay : MainAPI() {
     private fun baseOf(url: String): String {
         return runCatching {
             val uri = java.net.URI(url)
-            "${uri.scheme}://${uri.host}"
+            val scheme = uri.scheme ?: return@runCatching mainUrl
+            val host = uri.host ?: return@runCatching mainUrl
+            "$scheme://$host"
         }.getOrDefault(mainUrl)
+    }
+
+    private fun resolveUrl(base: String, path: String): String {
+        val cleaned = path.replace("&amp;", "&").trim()
+        if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) return cleaned
+        return runCatching {
+            java.net.URI(base).resolve(cleaned).toString()
+        }.getOrDefault(cleaned)
     }
 
     private fun showStatusOf(status: String?): ShowStatus = when (status) {
@@ -1147,7 +2055,10 @@ class FlixPlay : MainAPI() {
         val url: String? = null,
         val type: String? = null,
         val quality: String? = null,
+        val qualities: List<String>? = null,
         val label: String? = null,
+        val noReferrer: Boolean? = null,
+        val manualOnly: Boolean? = null,
         val subtitles: List<VidlySubtitle>? = null,
     )
 
