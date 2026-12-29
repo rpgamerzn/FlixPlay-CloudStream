@@ -494,7 +494,11 @@ class FlixPlay : MainAPI() {
         else -> Qualities.Unknown.value
     }
 
-    private data class HlsProbe(val maxHeight: Int, val hasVariants: Boolean)
+    private data class HlsProbe(
+        val maxHeight: Int,
+        val hasVariants: Boolean,
+        val variants: List<Pair<Int, String>> = emptyList()
+    )
 
     private suspend fun fetchHls(
         url: String,
@@ -509,24 +513,33 @@ class FlixPlay : MainAPI() {
         val text = runCatching { res.text }.getOrNull() ?: return null
         if (!text.trimStart().startsWith("#EXTM3U")) return null
         val hasVariants = text.contains("#EXT-X-STREAM-INF", true)
-        val heights = parseVariantHeights(text)
-        return HlsProbe(heights.maxOrNull() ?: 0, hasVariants)
+        val variants = parseVariants(text, url)
+        val heights = variants.map { it.first }.filter { it > 0 }
+        return HlsProbe(heights.maxOrNull() ?: 0, hasVariants, variants)
     }
 
-    private fun parseVariantHeights(text: String): List<Int> {
-        val heights = mutableListOf<Int>()
-        for (line in text.lineSequence()) {
+    private fun parseVariants(text: String, baseUrl: String): List<Pair<Int, String>> {
+        val variants = mutableListOf<Pair<Int, String>>()
+        val lines = text.lines()
+        for (i in lines.indices) {
+            val line = lines[i]
             if (!line.trimStart().startsWith("#EXT-X-STREAM-INF")) continue
+            var height = 0
             val resolution = Regex("""RESOLUTION=(\d+)x(\d+)""").find(line)
             if (resolution != null) {
-                resolution.groupValues[2].toIntOrNull()?.let { heights.add(it) }
-                continue
+                height = resolution.groupValues[2].toIntOrNull() ?: 0
+            } else {
+                val name = Regex("""NAME=\x22([^\x22]+)\x22""").find(line)?.groupValues?.get(1)
+                height = qualityHeight(name)
             }
-            val name = Regex("""NAME=\x22([^\x22]+)\x22""").find(line)?.groupValues?.get(1)
-            val h = qualityHeight(name)
-            if (h > 0) heights.add(h)
+            var j = i + 1
+            while (j < lines.size && lines[j].isBlank()) j++
+            val variantUrl = lines.getOrNull(j)?.trim()
+                ?.takeIf { it.isNotBlank() && !it.startsWith("#") }
+                ?: continue
+            variants.add(height to resolveUrl(baseUrl, variantUrl))
         }
-        return heights
+        return variants
     }
 
     private fun isHdHls(probe: HlsProbe, qualityHint: Int = 0): Boolean =
@@ -1251,9 +1264,19 @@ class FlixPlay : MainAPI() {
         val playerHtml = app.get(playerUrl, referer = inner.url).text
         val configText = Regex("""window\.CONFIG\s*=\s*(\{.*?\});\s*</script>""", RegexOption.DOT_MATCHES_ALL)
             .find(playerHtml)?.groupValues?.get(1) ?: playerHtml
-        val streamApi = Regex("""\x22api\x22\s*:\s*\x22([^\x22]+)\x22""")
+        val apiBaseRaw = Regex("""\x22api\x22\s*:\s*\x22([^\x22]+)\x22""")
             .find(configText)?.groupValues?.get(1)
-            ?.replace("\\/", "/")?.replace("\\u0026", "&")?.replace("&amp;", "&") ?: return
+            ?: Regex("""\x22(?:metaApi|streamBase)\x22\s*:\s*\x22([^\x22]+)\x22""")
+                .find(configText)?.groupValues?.get(1) ?: return
+        val apiBase = apiBaseRaw
+            .replace("\\/", "/")
+            .replace("\\u0026", "&")
+            .replace("&amp;", "&")
+        // Movies expose "api" already ending in stream_urls; TV exposes only
+        // "metaApi"/"streamBase" and needs "&stream_urls" appended.
+        val streamApi = if (apiBase.contains("stream_urls", true)) apiBase else {
+            apiBase + (if (apiBase.contains("?")) "&" else "?") + "stream_urls"
+        }
         val token = Regex("""\x22apiToken\x22\s*:\s*\x22([^\x22]+)\x22""")
             .find(configText)?.groupValues?.get(1) ?: return
 
@@ -1320,12 +1343,26 @@ class FlixPlay : MainAPI() {
             val linkUrl = setQueryParam(rawUrl, "token", accessToken)
             val probe = fetchHls(linkUrl, linkHeaders, playerReferer, 20) ?: continue
             if (!probe.hasVariants || probe.maxHeight < 720) continue
+            // A dead mirror can still serve the master playlist while its
+            // variants return 403. Verify an HD variant playlist first so
+            // only actually playable Vidsrc mirrors are shown.
+            var workingHeight = 0
+            for ((height, variantUrl) in probe.variants
+                .filter { it.first >= 720 }
+                .sortedByDescending { it.first }) {
+                val variantLink = setQueryParam(variantUrl, "token", accessToken)
+                if (fetchHls(variantLink, linkHeaders, playerReferer, 20) != null) {
+                    workingHeight = height
+                    break
+                }
+            }
+            if (workingHeight == 0) continue
             if (!seen.add(rawUrl)) continue
             callback(
                 newExtractorLink("FlixPlay", "Vidsrc", linkUrl, ExtractorLinkType.M3U8) {
                     this.referer = playerReferer
                     this.headers = linkHeaders
-                    this.quality = qualityForHeight(probe.maxHeight)
+                    this.quality = qualityForHeight(workingHeight)
                 }
             )
         }
