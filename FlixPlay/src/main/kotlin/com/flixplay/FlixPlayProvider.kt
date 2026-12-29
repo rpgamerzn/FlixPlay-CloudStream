@@ -349,7 +349,8 @@ class FlixPlay : MainAPI() {
             val first = fetchProvider("")
             val serverNames = mutableMapOf<String, String>()
             first?.provider?.let { p ->
-                if (!p.id.isNullOrBlank()) serverNames[p.id] = p.label ?: p.id
+                val pid = p.id.orEmpty()
+                if (pid.isNotBlank()) serverNames[pid] = p.label ?: pid
             }
             first?.servers.orEmpty().forEach { srv ->
                 val id = srv.id ?: return@forEach
@@ -1683,7 +1684,7 @@ class FlixPlay : MainAPI() {
                     if (cut in 1L until 50_000_000L) {
                         val raw = runCatching { body.bytes() }.getOrNull()
                         if (raw != null) {
-                            if (raw.size > cut) {
+                            if (raw.size.toLong() > cut) {
                                 val stripped = raw.copyOfRange(cut.toInt(), raw.size)
                                 return@Interceptor response.newBuilder()
                                     .body(stripped.toResponseBody("video/mp2t".toMediaTypeOrNull()))

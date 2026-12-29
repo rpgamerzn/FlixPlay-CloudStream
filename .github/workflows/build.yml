@@ -42,7 +42,7 @@ jobs:
       - name: Pre-warm JitPack snapshot
         run: |
           for i in 1 2 3; do
-            curl -fsSL "https://jitpack.io/com/github/recloudstream/gradle/master-SNAPSHOT/gradle-master-SNAPSHOT.pom" -o /dev/null && break
+            curl -fsSL "https://jitpack.io/com/github/recloudstream/gradle/-SNAPSHOT/gradle--SNAPSHOT.pom" -o /dev/null && break
             sleep 15
           done
 
